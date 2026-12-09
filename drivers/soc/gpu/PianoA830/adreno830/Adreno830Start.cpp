@@ -964,7 +964,8 @@ void noteFaultDetail(const A830SmmuFault &fault,uint32_t index)
 {
     NativeAdrenoFaultDetail d{};
     d.far=fault.far;d.index=index;d.lines=A830SmmuFaultLines;
-    d.completed=g830.fence.completed();d.issued=g830.ring.lastSubmitted();
+    d.trace=fault.trace;d.sampled=fault.sampled;d.polled=fault.polled;
+    d.completed=fault.completed;d.issued=fault.issued;
     A830PowerState *power=adreno830_power_state();
     if(power && power->accessBegin(true)) {
         for(unsigned pipe=0;pipe<2;++pipe) {

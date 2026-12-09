@@ -507,6 +507,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
     *record=Mapping{};
     record->memory=memory;record->iova=iova;record->spans=memory->spanCount();record->permissions=permissions;
     record->writeback=writeback;record->shareability=shareability;
+    traceMapping(Adreno830VmMapBegin,*record,next_handle_);
     ++objects_;
     __atomic_store_n(&bytes_,bytes_+memory->bytes(),__ATOMIC_RELAXED);
     /* Once, before the GPU can see the pages: an import is cleaned (and invalidated when the GPU writes it) through its physical
@@ -560,6 +561,7 @@ IOReturn NativeAdrenoVm::mapLocked(NativeAdrenoMemory *memory,unsigned upper,uin
         if(p0b_began)NativeAdrenoP0bTime(native_adreno_p0b_map_us[p0b_kind],NativeAdrenoP0bNow()-p0b_began);
     }
     record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,(uint32_t)(record-mappings_));
+    traceMapping(Adreno830VmMapCommit,*record,record->handle);
     result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::map(NativeAdrenoMemory *memory,unsigned upper,uint64_t iova,
@@ -667,6 +669,34 @@ bool NativeAdrenoVm::completed(uint64_t fence) const
     const uint32_t done=__atomic_load_n(fence_,__ATOMIC_ACQUIRE);
     return int32_t(done-uint32_t(fence))>=0;
 }
+void NativeAdrenoVm::traceBo(Adreno830VmEvent op,uint64_t bo,const NativeAdrenoMemory &memory,uint64_t handle,uint64_t cpu) const
+{
+    if(!adreno830VmTracing())return;
+    VM_LOCKED;
+    const Mapping *m=find(handle);
+    Adreno830VmEventData e{};
+    e.op=op;e.vm=uint64_t(this);e.bo=bo;e.memory=uint64_t(&memory);e.handle=handle;
+    e.cpu=cpu?cpu:uint64_t(memory.mapping());e.bytes=memory.bytes();
+    if(m) {e.iova=m->iova;e.jobs=m->jobs;e.last_use=m->last_use;}
+    e.completed=fence_?__atomic_load_n(fence_,__ATOMIC_ACQUIRE):0;
+    e.issued=adreno830VmTraceIssued?adreno830VmTraceIssued():0;
+    (void)adreno830VmTrace(e);
+}
+void NativeAdrenoVm::traceWindow(uint64_t start,uint64_t bytes)
+{
+    VM_LOCKED;
+    trace_start_=start;trace_bytes_=bytes;
+}
+void NativeAdrenoVm::traceMapping(Adreno830VmEvent op,const Mapping &m,uint64_t handle,IOReturn status) const
+{
+    if(!adreno830VmTracing() || m.iova<trace_start_ || m.iova-trace_start_>=trace_bytes_)return;
+    Adreno830VmEventData e{};
+    e.op=op;e.vm=uint64_t(this);e.memory=uint64_t(m.memory);e.handle=handle;e.cpu=uint64_t(m.memory->mapping());
+    e.iova=m.iova;e.bytes=m.memory->bytes();e.jobs=m.jobs;e.last_use=m.last_use;e.status=uint32_t(status);
+    e.completed=fence_?__atomic_load_n(fence_,__ATOMIC_ACQUIRE):0;
+    e.issued=adreno830VmTraceIssued?adreno830VmTraceIssued():0;
+    (void)adreno830VmTrace(e);
+}
 IOReturn NativeAdrenoVm::unmap(uint64_t handle)
 {
     native_adreno_trace_stage=10;
@@ -676,7 +706,9 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     if(poisoned_)return kIOReturnNotReady;
     Mapping *record=find(handle);if(!record)return kIOReturnBadArgument;
     /* Only this buffer's own last use decides (ARCHITECTURE 4.6.4): the GPU is never idled globally for an unmap. */
-    if(record->jobs || !completed(record->last_use))return kIOReturnBusy;
+    const bool busy=record->jobs || !completed(record->last_use);
+    traceMapping(Adreno830VmUnmap,*record,handle,busy?kIOReturnBusy:kIOReturnSuccess);
+    if(busy)return kIOReturnBusy;
     PhaseClock clock;
     native_adreno_trace_stage=11;
     clock.lap(1,1);
@@ -720,6 +752,7 @@ IOReturn NativeAdrenoVm::unmap(uint64_t handle)
     clock.lap(1,3);
     erase(at,spans,upper);record->mapped_spans=0;result_.completed_spans=spans;
     }
+    traceMapping(Adreno830VmTlbDone,*record,handle);
     native_adreno_trace_stage=14;
     clock.lap(1,4);
     if(record->memory->retireAfterQuiescence()!=kIOReturnSuccess)return fail(ArmSmmu4KStateMismatch);
@@ -972,7 +1005,7 @@ uint64_t NativeAdrenoVm::handleAt(uint64_t iova) const
     return 0;
 }
 #ifdef ADRENO830_MACOS
-IOReturn NativeAdrenoVm::locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAdrenoVmPlace *below) const
+IOReturn NativeAdrenoVm::locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAdrenoVmPlace *below,Adreno830VmToken fault) const
 {
     if(over)*over={};
     if(below)*below={};
@@ -981,18 +1014,49 @@ IOReturn NativeAdrenoVm::locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAd
     if(!mappings_)return kIOReturnNotReady;
     const auto place=[](const Mapping &m)->NativeAdrenoVmPlace {
         const NativeAdrenoMemory &o=*m.memory;
-        const uint8_t kind=o.scanout()?NativeAdrenoVmKindScanout:o.imported()?NativeAdrenoVmKindImport:
-                           o.pooled()?NativeAdrenoVmKindPool:NativeAdrenoVmKindOwn;
-        return {m.handle,m.iova,o.bytes(),kind};
+        NativeAdrenoVmPlace p{};
+        p.handle=m.handle;p.iova=m.iova;p.bytes=o.bytes();
+        p.kind=o.scanout()?NativeAdrenoVmKindScanout:o.imported()?NativeAdrenoVmKindImport:
+               o.pooled()?NativeAdrenoVmKindPool:NativeAdrenoVmKindOwn;
+        p.memory=uint64_t(&o);p.cpu=uint64_t(o.mapping());p.jobs=m.jobs;p.last_use=m.last_use;
+        return p;
     };
+    NativeAdrenoVmPlace current{};
     uint64_t highest=0;
     for(size_t i=0;i<high_;++i) {
         const Mapping &m=mappings_[i];
         if(!m.memory)continue;
         const uint64_t bytes=m.memory->bytes();
-        if(iova>=m.iova && iova-m.iova<bytes) {if(over)*over=place(m);continue;}
+        if(iova>=m.iova && iova-m.iova<bytes) {
+            current=place(m);
+            const uint64_t offset=(iova-m.iova)&~UINT64_C(4095);
+            for(size_t n=0;n<m.memory->spanCount();++n) {
+                const auto &span=m.memory->spans()[n];
+                if(offset>=span.offset && offset-span.offset<span.bytes) {
+                    const ArmSmmu4KPagedAttrs attrs={m.permissions,m.writeback,m.shareability};
+                    current.expected=ArmSmmu4KPagedLeaf(&attrs,span.physical+offset-span.offset);break;
+                }
+            }
+            continue;
+        }
         if(m.iova<iova && m.iova+bytes>highest) {highest=m.iova+bytes;if(below)*below=place(m);}
     }
+    if(poisoned_)current.leaf_state=Adreno830VmPoisoned;
+    else if(!paged_)current.leaf_state=Adreno830VmNonPaged;
+    else if(ArmSmmu4KPagedLookup(&pg_->space,iova,&current.descriptor))current.leaf_state=Adreno830VmLookupError;
+    else if(current.handle)current.leaf_state=!current.descriptor?Adreno830VmLiveMissing:
+        current.expected && current.expected==current.descriptor?Adreno830VmLiveCorrect:Adreno830VmLiveWrong;
+    else current.leaf_state=current.descriptor?Adreno830VmStray:Adreno830VmEmpty;
+    if(adreno830VmTracing()) {
+        Adreno830VmEventData e{};
+        e.op=Adreno830VmCurrent;e.vm=uint64_t(this);e.memory=current.memory;e.handle=current.handle;
+        e.cpu=current.cpu;e.iova=iova;e.bytes=current.bytes;e.jobs=current.jobs;e.last_use=current.last_use;
+        e.completed=fence_?__atomic_load_n(fence_,__ATOMIC_ACQUIRE):0;
+        e.issued=adreno830VmTraceIssued?adreno830VmTraceIssued():0;e.status=current.leaf_state;
+        e.expected=current.expected;e.descriptor=current.descriptor;e.related=fault.sequence;e.related_epoch=fault.epoch;
+        current.trace=adreno830VmTrace(e);
+    }
+    if(over)*over=current;
     return kIOReturnSuccess;
 }
 #endif
@@ -1554,6 +1618,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     *record=Mapping{};
     record->memory=memory;record->iova=iova;record->spans=1;record->permissions=permissions;
     record->writeback=writeback;record->shareability=shareability;
+    traceMapping(Adreno830VmMapBegin,*record,next_handle_);
     ++objects_;
     __atomic_store_n(&bytes_,bytes_+bytes,__ATOMIC_RELAXED);
     if(coherentMapping(writeback))native_adreno_coherent_skips[0]=native_adreno_coherent_skips[0]+1;
@@ -1596,6 +1661,7 @@ IOReturn NativeAdrenoVm::mapPagedLocked(NativeAdrenoMemory *memory,uint64_t iova
     ++pg_->stats.maps;
     if(bytes_>pg_->stats.mapped_peak)pg_->stats.mapped_peak=bytes_;
     record->handle=next_handle_++;*handle=record->handle;index_.insert(record->handle,uint32_t(slot));
+    traceMapping(Adreno830VmMapCommit,*record,record->handle);
     result_.complete=true;return kIOReturnSuccess;
 }
 IOReturn NativeAdrenoVm::mapPaged(NativeAdrenoMemory *memory,uint64_t iova,unsigned permissions,unsigned writeback,unsigned shareability,

@@ -5,6 +5,7 @@
 #include "Adreno830Status.h"
 #include "Sm8750Scm.h"
 #include "A830Profile.h"
+#include "../../Adreno830VmDiagnostics.h"
 
 /* The A830 GPU SMMU (ARM MMU-500 at 0x3DA0000, ARCHITECTURE 4.5, 4.12): the read-only survey of S3, the take-over of the GMU
  * bank (CB2, slot 1, SID 5) and the GPU bank (CB0, slot 0, SID 0, LPAC SID 1 on slot 3), the context-fault interrupts, the TLB
@@ -74,6 +75,7 @@ struct A830SmmuReadback {
 struct A830SmmuFailure {uint16_t step,reason;uint64_t reg,value,expect;};
 /* One context fault (ARCHITECTURE 4.12.3), recorded by contextIrq or poll and drained by the bottom half. */
 struct A830SmmuFault {
+    Adreno830VmToken trace{};
     uint64_t far;
     uint32_t fsr,fsynr0,fsynr1;
     uint16_t sid;                     /* CBFRSYNRA[15:0] */

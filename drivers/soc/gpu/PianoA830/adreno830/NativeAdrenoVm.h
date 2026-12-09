@@ -4,6 +4,7 @@
 #include "NativeAdrenoSmmuContext.h"
 #include "NativeAdrenoHandleIndex.h"
 #include "ArmSmmu4KPaged.h"   /* UniXNU-piano: GPU-PAGED P1 */
+#include "../../Adreno830VmDiagnostics.h"
 struct NativeAdrenoVmRegion {
     NativeAdrenoMemory *tables;
     ArmSmmu4KLiveArena *arena;
@@ -77,7 +78,12 @@ struct NativeAdrenoVmRefusal {
  * task's pages (import) or the hand-off scanout. */
 enum NativeAdrenoVmKind : uint8_t {NativeAdrenoVmKindNone,NativeAdrenoVmKindOwn,NativeAdrenoVmKindPool,NativeAdrenoVmKindImport,
                                    NativeAdrenoVmKindScanout};
-struct NativeAdrenoVmPlace {uint64_t handle,iova,bytes;uint8_t kind;};
+struct NativeAdrenoVmPlace {
+    uint64_t handle=0,iova=0,bytes=0;uint8_t kind=0;
+    uint64_t memory=0,cpu=0,jobs=0,last_use=0,expected=0,descriptor=0;
+    uint32_t leaf_state=Adreno830VmDetached;
+    Adreno830VmToken trace{};
+};
 #endif
 #ifndef ADRENO830_MACOS
 struct NativeAdrenoVmRefusal;   /* macOS builds only; the paged map path takes a pointer to it */
@@ -165,6 +171,8 @@ class NativeAdrenoVm final {
     struct Window {uint64_t iova,bytes;unsigned upper;} windows_[NativeAdrenoVmMaxWindows]{};
     size_t window_count_=0;
     const volatile uint32_t *fence_=nullptr;
+    uint64_t trace_start_=0,trace_bytes_=0;
+    void traceMapping(Adreno830VmEvent,const Mapping &,uint64_t handle,IOReturn status=0) const;
     void *lock_=nullptr;
     ArmSmmu4KRange *ranges_=nullptr;
     size_t capacity_=0,lower_count_=0,upper_count_=0,objects_=0;
@@ -388,7 +396,9 @@ public:
     size_t spanCapacity() const {return capacity_;}
     /* UniXNU-piano (2026-11-21): the mapping over iova (*over) and the one with the highest end at or below iova (*below), either null;
      * handle 0 where there is none. One walk over the mappings under the VM's lock (a fault's detail, never a hot path). */
-    IOReturn locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAdrenoVmPlace *below) const;
+    IOReturn locate(uint64_t iova,NativeAdrenoVmPlace *over,NativeAdrenoVmPlace *below,Adreno830VmToken fault={}) const;
 #endif
+    void traceWindow(uint64_t start,uint64_t bytes);
+    void traceBo(Adreno830VmEvent,uint64_t bo,const NativeAdrenoMemory &,uint64_t handle,uint64_t cpu=0) const;
 };
 #endif

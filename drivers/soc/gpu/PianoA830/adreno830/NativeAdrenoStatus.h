@@ -3,6 +3,7 @@
 #define NATIVE_ADRENO_STATUS_H
 #include <IOKit/IOTypes.h>
 #include <stdint.h>
+#include "../../Adreno830VmDiagnostics.h"
 
 /* IOReturn values the shared (host-tested) code returns beyond the host fixture's set. They carry the kernel's own values
  * (IOKit/IOReturn.h); host tests compare against these names, the kernel build checks them against IOReturn.h below. */
@@ -84,6 +85,8 @@ bool native_adreno_note_page_fault(uint64_t far,uint32_t completed,uint32_t issu
  * boot (1..lines). native_adreno_note_fault_detail adds whose jobs are in flight, what is mapped at FAR and FAR - 4 GiB and what the
  * command words at the IBs hold; it prints only, after native_adreno_note_page_fault, in the same thread context. */
 struct NativeAdrenoFaultDetail {
+    Adreno830VmToken trace{};
+    bool sampled=false,polled=false;
     uint64_t far;
     uint32_t index,lines,completed,issued;
     bool ibs;

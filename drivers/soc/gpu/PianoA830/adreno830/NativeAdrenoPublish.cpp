@@ -2268,6 +2268,12 @@ extern "C" IOReturn native_adreno_publish(NativeAdrenoVm *vm,NativeAdrenoSubmit 
     }
     g.vm=vm;g.submit=submit;g.ring=ring;g.clock=*clock;g.timer=timer;g.info=info;g.windows=windows;
     g.input_bits=input_bits;g.output_bits=output_bits;g.service=service;
+#ifdef ADRENO830_MACOS
+    adreno830VmTraceClock=mach_absolute_time;
+    adreno830VmTraceIssued=[] {return g.ring->lastSubmitted();}; // atomic load, no Ring lock
+    vm->traceWindow(windows[0].start,windows[0].bytes);
+    __atomic_store_n(&adreno830VmTraceRing,&erhai_trace_gpu,__ATOMIC_RELEASE);
+#endif
     /* The VM's phase and kind counters count from here on (pagani-gpu-kopt bit 5): the clients' mappings, which is what they are for. */
     native_adreno_vm_now_us=NativeAdrenoKoptOn(NativeAdrenoKoptVmClock)?nowUs:nullptr;
     native_adreno_p0b_now_us=nowUs;   /* UniXNU-piano: GPU-PAGED P0b's figures (NativeAdrenoPoolBypass.h) are timed from here on */
@@ -2469,10 +2475,10 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
     typedef unsigned long long u64;
     const uint64_t far=d->far,low=far>>32?far-(UINT64_C(1)<<32):0;   /* FAR - 4 GiB (0: FAR is below 4 GiB) */
     NativeAdrenoRangeMask ranges=0;
-    const bool known=g.submit->rangesInFlight(d->completed,d->issued,&ranges)==kIOReturnSuccess;
+    const bool known=d->sampled && g.submit->rangesInFlight(d->completed,d->issued,&ranges)==kIOReturnSuccess;
     NativeAdrenoVmPlace over[2]{},below[2]{};
     const uint64_t at[2]={far,low};
-    for(unsigned i=0;i<2;++i)if(at[i])(void)g.vm->locate(at[i],&over[i],&below[i]);
+    for(unsigned i=0;i<2;++i)if(at[i])(void)g.vm->locate(at[i],&over[i],&below[i],d->trace);
     const uint64_t next=g.vm->nextHandle();
     /* [pipe][IB1, IB2]: the read position and the dword index of FAR's page (far) and FAR - 4 GiB's (low); -1 none, -2 not read. */
     struct Scan {uint64_t pos;int far,low;};
@@ -2563,5 +2569,10 @@ extern "C" void native_adreno_note_fault_detail(const NativeAdrenoFaultDetail *d
     }
     if(locked)IOLockUnlock(g.lock);
     for(unsigned i=0;i<Lines;++i)if(lines[i][0])boot_progress_gpu_event(lines[i]);
+    if(adreno830VmTracing())for(unsigned i=0;i<2;++i)if(at[i]) {
+        char current[256];
+        adreno830VmCurrentLine(current,sizeof current,at[i],over[i],d->trace);
+        boot_progress_gpu_event(current);
+    }
 }
 #endif

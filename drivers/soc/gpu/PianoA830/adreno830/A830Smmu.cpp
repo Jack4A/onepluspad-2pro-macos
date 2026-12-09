@@ -662,12 +662,23 @@ void A830Smmu::recordFault(Bank &b,uint32_t fsr,bool polled,bool sampled,uint32_
 {
     const uint32_t off=cbOffset(b.cb);
     A830SmmuFault fault{};
+    Adreno830VmToken began{};
+    if(b.cb==config_.cb_gpu && adreno830VmTracing()) {
+        Adreno830VmEventData e{};e.op=Adreno830VmFaultBegin;e.completed=completed;e.issued=issued;
+        began=adreno830VmTrace(e); // bracket the MMIO reads; a racing VM transaction makes the interval inconclusive
+    }
     uint32_t far_lo=0,far_hi=0,frsynra=0;
     (void)read32(off+A830_SMMU_CB_FAR,&far_lo);(void)read32(off+A830_SMMU_CB_FAR_HI,&far_hi);
     (void)read32(off+A830_SMMU_CB_FSYNR0,&fault.fsynr0);(void)read32(off+A830_SMMU_CB_FSYNR1,&fault.fsynr1);
     (void)read32(A830_SMMU_GR1_CBFRSYNRA(b.cb),&frsynra);
     fault.far=uint64_t(far_hi)<<32|far_lo;fault.fsr=fsr;fault.sid=uint16_t(frsynra);fault.cb=b.cb;fault.polled=polled;
     fault.sampled=sampled;fault.completed=completed;fault.issued=issued;
+    if(b.cb==config_.cb_gpu && adreno830VmTracing()) {
+        Adreno830VmEventData e{};e.op=Adreno830VmFault;e.iova=fault.far;
+        e.completed=completed;e.issued=issued;e.status=uint64_t(polled)|(uint64_t(sampled)<<1);
+        e.related=began.sequence;e.related_epoch=began.epoch;
+        fault.trace=adreno830VmTrace(e); // CPU observation, not the earlier hardware latch time
+    }
     (void)pushFault(fault);
     /* Written back to clear; a stalled transaction (stall mode only) is terminated. */
     (void)write32(off+A830_SMMU_CB_FSR,fsr);

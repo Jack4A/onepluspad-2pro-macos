@@ -780,7 +780,12 @@ paths = ["userland/bench/", "drivers/soc/frametrace/"]
 run = '''
 cc -std=c11 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all userland/bench/tests/test_bench_host.c -lm -o "$OUT/test_bench_host"
 "$OUT/test_bench_host"
-cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/erhai-bench.c -o "$OUT/erhai-bench"
+bench_libs=()
+if [ "$(uname -s)" = Darwin ]; then
+  # Same framework dependencies as userland/bench/build.py.
+  bench_libs=(-framework IOKit -framework CoreFoundation -framework CoreGraphics)
+fi
+cc -std=c11 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -pthread userland/bench/erhai-bench.c -o "$OUT/erhai-bench" "${bench_libs[@]}"
 "$OUT/erhai-bench" cpu 0.1 2
 "$OUT/erhai-bench" wakeup 0.2 1000 0
 "$OUT/erhai-bench" wakeup 0.2 1000 2
@@ -1536,4 +1541,46 @@ paths = ["userland/metal/NativeMetal/NativeBridgeMetalFrontend.mm", "tests/metal
 needs = ["METAL_SDK"]
 run = '''
 PYTHONDONTWRITEBYTECODE=1 python3 tests/metal/test_resource_group_membership.py "$OUT" "$METAL_SDK"
+'''
+
+[[test]]
+name = "gpu-mapping-history"
+paths = ["drivers/soc/gpu/", "drivers/soc/frametrace/", "tools/erhai-gpu-vm-trace.py", "tests/test_gpu_vm_trace.py"]
+run = '''
+a=drivers/soc/gpu/PianoA830/adreno830
+k=drivers/soc/gpu/PianoA830/kits
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/obj"
+for h in IOKit/IOTypes.h IOKit/IOReturn.h IOKit/IOBufferMemoryDescriptor.h IOKit/IOLib.h kern/task.h; do
+  echo '#include "XnuMemoryFixture.h"' > "$OUT/host/$h"
+done
+echo '#include "Adreno830HostClock.h"' > "$OUT/host/kern/clock.h"
+for f in "$k/ArmSmmu4K"/ArmSmmu4K*.c; do
+  case "$(basename "$f")" in ArmSmmu4KMmio.c) continue ;; esac
+  cc -std=c11 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -I"$k/ArmSmmu4K" -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"
+done
+cp "$a/NativeAdrenoMemory.cpp" "$OUT/NativeAdrenoMemory.cpp"
+python3 -c 'import pathlib, sys; p = pathlib.Path(sys.argv[1]); p.write_text(p.read_text().replace("__asm__ volatile(\"dsb sy\":::\"memory\");", "__atomic_thread_fence(__ATOMIC_SEQ_CST);"))' "$OUT/NativeAdrenoMemory.cpp"
+for s in "$OUT/NativeAdrenoMemory" "$a/NativeAdrenoSmmuMemory" "$a/NativeAdrenoVm" "$a/NativeAdrenoSmmuContext" "$a/A830Smmu" "$a/Adreno830Status"; do
+  c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+    -I"$OUT/host" -I"$a/tests" -I"$a" -I"$k/ArmSmmu4K" -Idrivers/soc/gpu/include -I"$a/platform/sm8750" \
+    -c "$s.cpp" -o "$OUT/obj/$(basename "$s").o"
+done
+c++ -std=c++23 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -DADRENO830_HOST_TEST -DADRENO830_MACOS \
+  -isystem "$OUT/host" -isystem "$a/tests" -isystem "$a" -isystem "$k/ArmSmmu4K" -isystem drivers/soc/gpu/include -isystem "$a/platform/sm8750" \
+  -c drivers/soc/gpu/tests/mapping-history.cpp -o "$OUT/obj/mapping-history.o"
+c++ -std=c++23 -O2 -fsanitize=address,undefined -fno-sanitize-recover=all "$OUT/obj/"*.o -lpthread -o "$OUT/t"
+"$OUT/t" "$OUT"
+python3 tests/test_gpu_vm_trace.py "$OUT"
+'''
+
+[[test]]
+name = "frame-trace-ownership"
+paths = ["drivers/soc/frametrace/", "drivers/soc/gpu/Adreno830VmDiagnostics.h"]
+run = '''
+mkdir -p "$OUT/host/IOKit" "$OUT/host/kern" "$OUT/host/sys"
+for h in IOKit/IOLib.h kern/clock.h sys/sysctl.h sys/kauth.h; do
+  touch "$OUT/host/$h"
+done
+c++ -std=c++23 -O1 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -I"$OUT/host" drivers/soc/frametrace/tests/ownership.cpp -o "$OUT/t"
+"$OUT/t"
 '''

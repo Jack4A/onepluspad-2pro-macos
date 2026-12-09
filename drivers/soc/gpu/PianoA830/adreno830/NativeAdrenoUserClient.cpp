@@ -605,6 +605,8 @@ IOReturn NativeAdrenoUserClient::importBo(const NativeAdrenoAbiBoImport *request
     }
     publish(*entry);
     entry->mapped=0;entry->iova=0;entry->mapped_state=false;entry->imported=true;entry->scanout=scanout;
+    if(source_==NativeAdrenoRingSourceRender && !queue_base_)
+        vm_->traceBo(Adreno830VmImport,entry->handle,entry->memory,0,request->address);
     reply->handle=entry->handle;
     native_adreno_import_live[0]=native_adreno_import_live[0]+1;
     {
@@ -667,6 +669,8 @@ IOReturn NativeAdrenoUserClient::mapBo(const NativeAdrenoAbiBoMap *request,
     if(status)return status;
 #endif
     entry->mapped=handle;entry->iova=request->iova;entry->mapped_state=true;
+    if(source_==NativeAdrenoRingSourceRender && !queue_base_)
+        vm_->traceBo(Adreno830VmBoMap,entry->handle,entry->memory,handle);
 #ifdef ADRENO830_MACOS
     noteMapped(*entry,true);   /* UniXNU-piano */
 #endif
@@ -686,6 +690,8 @@ IOReturn NativeAdrenoUserClient::freeBo(const NativeAdrenoAbiBoFree *request)
     if(!open_)return kIOReturnNotReady;
     Entry *entry=find(request->handle);
     if(!entry)return kIOReturnBadArgument;
+    if(source_==NativeAdrenoRingSourceRender && !queue_base_)
+        vm_->traceBo(Adreno830VmBoFree,entry->handle,entry->memory,entry->mapped);
     if(entry->unreleasable || entry->mapping_leases) {noteFreeRefused(entry->imported,entry->handle,kIOReturnBusy);return kIOReturnBusy;}
     if(entry->mapped_state) {
         /* Completed jobs must not pin the buffer: retire what the CP has passed before the unmap decides (one fence read; a
