@@ -138,17 +138,23 @@ def video_firmware():
 
 
 def display_override(work):
-    """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-    driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
+    """The built-in panel's color coordinates and HiDPI modes for the display identity the driver publishes.
+    Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
     display = tomllib.loads((PROJECT / 'boards/erhai/board.toml').read_text())['display']
     width, height = display['panel']['active']
     hidpi = display['hidpi']
     vendor, product = hidpi['vendor_id'], hidpi['product_id']
     modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
              for pct in hidpi['scales_percent']]
+    override = {'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4, 'scale-resolutions': modes}
+    # On 26C62, NativeGopDisplay's DisplayAttributes alone leave Color LCD at sRGB. Mirror the same panel
+    # primaries in the override as real CIE xy values (IOGraphicsTypes.h kDisplay*PointX/Y), not IOMFB's 16.16.
+    for color in ('Red', 'Green', 'Blue', 'White'):
+        x, y = display['panel']['chromaticity'][color.lower()]
+        override[f'Display{color}PointX'] = x
+        override[f'Display{color}PointY'] = y
     source = work / 'display-override.plist'
-    source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
-                                       'scale-resolutions': modes}))
+    source.write_bytes(plistlib.dumps(override))
     return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 

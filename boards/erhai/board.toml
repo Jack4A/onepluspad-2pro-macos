@@ -79,6 +79,8 @@ pon_log_ppids = [0x074, 0x075]
 
 [display.panel]
 model = "CSOT XN242"
+# XN242 QDCM 24924_StandardP3 (SDR, sRGB transfer, 6500 K). Nominal CIE xy from CSS Color 4 §10.4.
+chromaticity = { red = [0.680, 0.320], green = [0.265, 0.690], blue = [0.150, 0.060], white = [0.3127, 0.3290] }
 # Linux panel-novatek-nt36536.c, csot_xn242_desc.
 size_mm = [274, 193]
 # Linux panel-novatek-nt36536.c, csot_xn242_modes: 1696 pixels a DSI link, two links, by 2400.

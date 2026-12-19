@@ -47,6 +47,11 @@ def generate(board):
         lines.append(f'constexpr uint32_t {name} = {geometry["framebuffer-" + field]};')
     for name, field in [('kSplash', 'base'), ('kSplashBytes', 'size')]:
         lines.append(f'constexpr uint64_t {name} = {memory["framebuffer-" + field]:#x}ULL;')
+    # IOMFB DisplayAttributes encodes each CIE xy coordinate in unsigned 16.16.
+    for name in ('Red', 'Green', 'Blue', 'White'):
+        x, y = panel['chromaticity'][name.lower()]
+        lines.append(f'constexpr uint32_t kPanel{name}X = {round(x * 65536)}u;')
+        lines.append(f'constexpr uint32_t kPanel{name}Y = {round(y * 65536)}u;')
     lines += [
         f'constexpr uint32_t kRenderMaxWidth = {max_render_w}u;',
         f'constexpr uint32_t kRenderMaxHeight = {max_render_h}u;',

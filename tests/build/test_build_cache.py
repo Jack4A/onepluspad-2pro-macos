@@ -489,6 +489,17 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for k in ('turnip', 'metal', 'graphics', 'torch', 'dp', 'camera', 'thermal', 'touch'):
             self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
 
+        # 7. The display override carries panel xy as real numbers, independent of the HiDPI scales.
+        board_path.write_text(original.replace('red = [0.680, 0.320]', 'red = [0.640, 0.330]'))
+        digests = recipe_digests()
+        override = plistlib.loads((self.root / 'display-override.plist').read_bytes())
+        for color, xy in [('Red', (0.640, 0.330)), ('Green', (0.265, 0.690)),
+                          ('Blue', (0.150, 0.060)), ('White', (0.3127, 0.3290))]:
+            self.assertEqual(tuple(override[f'Display{color}Point{axis}'] for axis in 'XY'), xy)
+        self.assertEqual(override['scale-resolutions'], modes)
+        self.assertNotEqual(digests['Project'], base_digests['Project'])
+        self.assertEqual(digests['Data'], base_digests['Data'])
+
     def test_metal2vulkan_pin_invalidates_metal_and_graphics_only(self):
         repo = cloned_repo(self.root, ['pins', 'tools', 'userland'])
         build_mod = runpy.run_path(str(repo / 'tools/build'))

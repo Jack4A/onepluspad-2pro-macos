@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: BSD-2-Clause-Patent
-"""Verify that ErhaiDpuBoard.h derives HiDPI canvas limits, SMMU slot size and ProductID from board.toml."""
+"""Verify ErhaiDpuBoard.h panel chromaticities, HiDPI limits, SMMU slot size and ProductID."""
 from pathlib import Path
 import re
 import sys
@@ -41,6 +41,17 @@ def main():
     assert values['kSmmuSlotBytes'] == slot_bytes, values
     assert values['kProductId'] == hidpi['product_id'], values
     assert values['kBuiltinProductId'] == product_ascii, values
+    # CSS Color 4, lin_P3_to_XYZ: the columns are unit R, G, B; their sum is D65.
+    # Recover xy from those independent tristimulus values to within half a 16.16 step.
+    primaries = [(608311 / 1250200, 35783 / 156275, 0),
+                 (189793 / 714400, 247089 / 357200, 32229 / 714400),
+                 (198249 / 1000160, 198249 / 2500400, 5220557 / 5000800)]
+    white = tuple(map(sum, zip(*primaries)))
+    for name, xyz in zip(('Red', 'Green', 'Blue', 'White'), [*primaries, white]):
+        for axis, component in zip('XY', xyz[:2]):
+            key = f'kPanel{name}{axis}'
+            assert abs(values[key] - component / sum(xyz) * 65536) <= 0.5, (key, values[key])
+    print('panel chromaticities match Display P3 including D65: passed')
     print('board-derived HiDPI limits, 64 MiB SMMU window and SkyLight ProductID: passed')
 
 
