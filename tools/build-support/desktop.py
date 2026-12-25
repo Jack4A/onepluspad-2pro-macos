@@ -142,19 +142,16 @@ def driver_firmware():
         yield src, 'Library/Firmware/' + member
 
 
-def display_override(work):
-    """The built-in panel's HiDPI modes from board.toml, in the override file macOS reads for the display identity the
-    driver publishes. Each mode is the 2x backing size of the panel at one scale, two big-endian 32-bit numbers."""
-    display = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']
-    width, height = display['panel']['active']
-    hidpi = display['hidpi']
-    vendor, product = hidpi['vendor_id'], hidpi['product_id']
-    modes = [struct.pack('>II', 2 * ((width * 100 + pct // 2) // pct), 2 * ((height * 100 + pct // 2) // pct))
-             for pct in hidpi['scales_percent']]
-    source = work / 'display-override.plist'
-    source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
-                                       'scale-resolutions': modes}))
-    return source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
+def display_overrides(work):
+    """Each recommendation is a pair of big-endian 32-bit dimensions in 2x backing pixels."""
+    hidpi = runpy.run_path(str(PROJECT / 'tools/board.py'))['CONFIG']['display']['hidpi']
+    for profile in (hidpi, *hidpi.get('external', [])):
+        vendor, product = profile['vendor_id'], profile['product_id']
+        modes = [struct.pack('>II', 2 * w, 2 * h) for w, h in profile['logical_sizes']]
+        source = work / f'display-{vendor:x}-{product:x}.plist'
+        source.write_bytes(plistlib.dumps({'DisplayVendorID': vendor, 'DisplayProductID': product, 'IOGFlags': 4,
+                                           'scale-resolutions': modes}))
+        yield source, f'Library/Displays/Contents/Resources/Overrides/DisplayVendorID-{vendor:x}/DisplayProductID-{product:x}'
 
 
 def desktop_recipe(output, recipe, work, development=False):
@@ -211,7 +208,8 @@ def desktop_recipe(output, recipe, work, development=False):
     # /private/etc is the administrator's: this one line stays in the Data volume and only starts the image's script.
     add(PROJECT / 'image/desktop-rc.sh', 'private/etc/rc.server', 'Data', mode=0o755)
     add(PROJECT / 'image/bringup/erhai-state.sh', 'opt/erhai/libexec/erhai-state.sh', mode=0o755)
-    add(*display_override(work))
+    for source, target in display_overrides(work):
+        add(source, target)
 
     for item in options.get('file', []):
         files.append(dict(item, source=str((recipe.parent / item['source']).resolve())))

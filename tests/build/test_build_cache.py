@@ -499,18 +499,33 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         profile = self.root / 'profile.toml'
 
         def recipe_digests():
-            source, path = desktop_mod['display_override'](self.root)
-            profile.write_text('[settings]\nuser = "erhai"\n\n[[file]]\n'
-                               f'source = {json.dumps(str(source))}\npath = {json.dumps(path)}\nvolume = "Project"\n')
+            files = [dict(source=str(src), path=path, volume='Project')
+                     for src, path in desktop_mod['display_overrides'](self.root)]
+            desktop_mod['relocate'](files, self.root)
+            data = ['[settings]', 'user = "erhai"']
+            for item in files:
+                data.append('[[file]]')
+                data.extend(f'{k} = {json.dumps(v)}' for k, v in item.items())
+            profile.write_text('\n'.join(data))
             return desktop_mod['_recipe_volume_digests'](profile)
 
         board_path.write_text(original)
         base_digests = recipe_digests()
-        modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
-        self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
-        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
-                                               'scales_percent = [150, 200, 250]'))
+        entries = tomllib.loads(profile.read_text())['file']
+        expected = {
+            0x8750: [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)],
+            0x2732: [(6400, 3600), (5760, 3240), (5120, 2880), (4096, 2304), (3200, 1800)],
+        }
+        for product, sizes in expected.items():
+            suffix = f'Displays/Contents/Resources/Overrides/DisplayVendorID-610/DisplayProductID-{product:x}'
+            target = 'opt/erhai/share/' + suffix
+            entry, = [f for f in entries if f['path'] == target and f['volume'] == 'Project']
+            self.assertIn(dict(path='Library/' + suffix, link='/' + target, volume='Data'), entries)
+            plist = plistlib.loads(Path(entry['source']).read_bytes())
+            self.assertEqual((plist['DisplayVendorID'], plist['DisplayProductID'], plist['IOGFlags']), (0x610, product, 4))
+            self.assertEqual([struct.unpack('>II', m) for m in plist['scale-resolutions']], sizes)
+
+        board_path.write_text(original.replace('[1484, 1050], ', ''))
         s = snap()
         digests = recipe_digests()
         self.assertNotEqual(s['display'], base['display'])
