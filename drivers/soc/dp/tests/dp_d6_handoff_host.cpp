@@ -41,6 +41,92 @@ void testPlug()
   CHECK(r.run().empty() && r.m.transfers == quiet);
 }
 
+void testWide()
+{
+  // DisplayID Type I 5120x2880 at 60 Hz, 967.33 MHz. The base block prefers 4K60.
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, 0xdc, 0x79, 1, 0x84, 0xff, 19, 103, 1, 23, 128, 95, 0,
+              63, 11, 61, 0, 47, 0, 7, 0};
+  checksum(block, 1, 28);
+  Rig r;
+  r.m.caps[5] = 1;   // a branch can report a port change even with the same display
+  r.m.edid = makeEdid(kUhd60Rb, {block});
+  r.port(true);
+  CHECK(r.run() == kUp && r.m.shown.count == 1);
+  r.port(true, false, 3);
+  r.m.goodRate = kDpHbr2Khz;
+  r.run();
+  CHECK(r.out.link().rateKhz == kDpHbr2Khz && r.m.shown.count == 1);
+  r.m.goodRate = kDpHbr3Khz;
+  r.port(false);
+  r.run();
+  r.port(true, false, 3);
+  CHECK(r.run() == kUp && r.m.shown.count == 2);
+  const auto uhd = r.m.shown.modes[0].timing, wide = r.m.shown.modes[1].timing;
+  CHECK(wide.width == 5120 && wide.height == 2880 && wide.pixelKhz == 967330);
+  const auto bus = [&] { return r.m.reg(DpBlock::Dp, kP0 + kP0IntfConfig) & 0x10; };
+  r.d.mode = wide;
+  r.run();
+  CHECK(r.m.scanned == wide && bus() && r.m.shown.current == 1);
+  CHECK(r.link(kLinkTotalHorVer) == (2942u << 16 | 5480) && r.link(kLinkActiveHorVer) == (2880u << 16 | 5120));
+  CHECK(r.link(kLinkStart) == (14u << 16 | 336) && r.link(kLinkTu) == 0x2f && r.link(kLinkValidBoundary) == 0xa002b);
+  CHECK(r.link(kLinkMvid) == 127555 && r.link(kLinkNvid) == 106809);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgM) == 10100);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgN) == (~18091u & 0xffff));
+  r.m.losePulse = true;
+  r.port(true, true, 3);
+  CHECK(r.run().empty() && r.m.scanned == wide);
+  r.awake = false;
+  r.run();
+  r.awake = true;
+  r.run();
+  CHECK(r.m.scanned == wide && bus());
+  r.d.mode = uhd;
+  r.run();
+  CHECK(!bus() && r.m.scanned == uhd && r.m.shown.count == 2);
+  for (int fault = 0; fault < 3; ++fault) {
+    r.d.mode = wide;
+    r.m.rejectWide = fault == 0;
+    r.m.videoTimeout = fault == 1;
+    if (fault == 2) {
+      r.run();
+      CHECK(r.m.scanned == wide);
+      r.m.portChanged = r.m.slipped = true;
+      r.port(true, true, 3);
+    }
+    const auto log = r.run();
+    CHECK(std::find(log.begin(), log.end(), "unplugged") != log.end());
+    CHECK(r.out.status() == Hotplug::Active && !bus() && r.m.scanned == uhd && r.m.shown.count == 1);
+    CHECK(r.run().empty());
+    r.d.mode = {};
+    r.awake = false;
+    r.run();
+    r.awake = true;
+    r.run();
+    CHECK(r.m.scanned == uhd && r.m.shown.count == 1);
+    if (fault == 2) {
+      // A different display behind the same port must regain its own list.
+      r.m.edid = makeEdid(kUhd60, {block});
+      r.m.portChanged = r.m.slipped = true;
+      r.port(true, true, 3);
+      r.run();
+      CHECK(r.m.shown.count == 2 && r.m.scanned.pixelKhz == 594000);
+      r.m.edid = makeEdid(kUhd60Rb, {block});
+    }
+    r.port(false);
+    r.run();
+    r.port(true, false, 3);
+    CHECK(r.run() == kUp && r.m.shown.count == 2);
+  }
+  r.port(false);
+  r.run();
+  r.m.off();
+  ++block[16];   // a horizontal edge between pairs
+  checksum(block, 1, 28);
+  r.m.edid = makeEdid(kUhd60Rb, {block});
+  r.port(true, false, 3);
+  CHECK(r.run() == kUp && r.m.shown.count == 1);
+}
+
 void testSidesAndLanes()
 {
   Rig r;
@@ -604,6 +690,7 @@ void testOpenLink()
 int main()
 {
   testPlug();
+  testWide();
   testSidesAndLanes();
   testModes();
   testBlocks();

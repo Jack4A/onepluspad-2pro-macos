@@ -46,6 +46,7 @@ class DpHotplug {
   DpHotplugStatus hpd(Io &io, bool high, bool irq, unsigned pinLanes)
   {
     if (!high) {
+      wideFailed_ = false;
       disconnect(io);
       chosen_ = {};
       return status_;
@@ -74,6 +75,7 @@ class DpHotplug {
   DpExternalModes modes_{};
   size_t mode_ = 0;
   Sm8750DpuTiming chosen_{};
+  bool wideFailed_ = false;
   EdidInfo edid_{};
   DpReceiverCaps caps_{};
   uint8_t sinkStatus_[kDpSinkStatusBytes]{};
@@ -85,7 +87,7 @@ class DpHotplug {
     link_ = {};
     modes_ = {};
     mode_ = 0;
-    edid_ = {};
+    if (!wideFailed_) edid_ = {};
     caps_ = {};
     for (uint8_t &byte : sinkStatus_) byte = 0;
     status_ = DpHotplugStatus::Disconnected;
@@ -106,7 +108,14 @@ class DpHotplug {
     disconnect(io);
     pinLanes_ = pinLanes;
     if (!validDpLaneCount(pinLanes)) return status_ = DpHotplugStatus::InvalidPinLanes;
-    status_ = activate(io);
+    bool fallback = false;
+    status_ = activate(io, fallback);
+    if (fallback) {
+      // Teardown powers off the PHY. Start from AUX again before training the default stream.
+      io.teardown();
+      if (!io.wanted()) return status_;
+      status_ = activate(io, fallback);
+    }
     if (status_ != DpHotplugStatus::Active) io.teardown();
     return status_;
   }
@@ -124,7 +133,11 @@ class DpHotplug {
         EdidInfo now;
         return !changed || readDisplay(io, now) != DpHotplugStatus::Active || now == edid_;   // unread is not another display
       }
-      if (ms >= (present ? kDpRelockMs : kDpGoneMs) || !io.wanted()) return false;
+      if (!io.wanted()) return false;
+      if (ms >= (present ? kDpRelockMs : kDpGoneMs)) {
+        if (present && dpuTiming(modes_.modes[mode_]).wideBus()) wideFailed_ = true;
+        return false;
+      }
       io.delayUs(kDpSettleStepMs * 1000);
     }
   }
@@ -152,7 +165,7 @@ class DpHotplug {
   }
 
   template <typename Io>
-  DpHotplugStatus activate(Io &io)
+  DpHotplugStatus activate(Io &io, bool &fallback)
   {
     DpReceiverCaps caps;
     DpAuxStatus aux;
@@ -166,13 +179,23 @@ class DpHotplug {
     EdidInfo edid;
     const DpHotplugStatus read = readDisplay(io, edid);
     if (read != DpHotplugStatus::Active) return read;
+    if (wideFailed_ && edid != edid_) wideFailed_ = false;
+    if (wideFailed_ && chosen_.wideBus()) chosen_ = {};
     const DpTrainResult training = dp_train_detail::trainWithCaps(io, pinLanes_, caps);
     if (training.status != DpTrainStatus::Trained) return DpHotplugStatus::TrainFailed;
 
-    const DpExternalModes modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8);
+    const auto modes = buildDpExternalModes(edid, training.link, DpPixelFormat::Rgb8, !wideFailed_);
     if (!modes.count) return DpHotplugStatus::NoMode;
     const size_t mode = pick(modes);
-    if (!io.startStream(training.link, modes.modes[mode])) return DpHotplugStatus::StreamFailed;
+    if (!io.startStream(training.link, modes.modes[mode])) {
+      // Republish without the failed timing so the client takes the EDID default.
+      if (dpuTiming(modes.modes[mode]).wideBus() && io.wanted()) {
+        fallback = wideFailed_ = true;
+        chosen_ = {};
+        edid_ = edid;
+      }
+      return DpHotplugStatus::StreamFailed;
+    }
     link_ = training.link;
     modes_ = modes;
     mode_ = mode;

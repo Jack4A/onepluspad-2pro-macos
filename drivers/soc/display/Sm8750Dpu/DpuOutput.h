@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The external output's path: CTL1, one or two mixers of the board's pair behind a MERGE_3D, a DMA pipe for each and one for the cursor,
-// INTF0 to the DisplayPort controller. No DSPP, no DSC, one pixel a clock.
+// INTF0 to the DisplayPort controller. No DSPP, no DSC, one or two pixels a clock.
 // Registers, their order and their values: Linux drm/msm/disp/dpu1 dpu_encoder_phys_vid.c, dpu_encoder.c
 // (dpu_encoder_helper_phys_cleanup), dpu_hw_intf.c, dpu_hw_ctl.c, dpu_hw_lm.c, dpu_hw_merge3d.c, dpu_hw_top.c, dpu_plane.c.
 #pragma once
@@ -20,6 +20,7 @@ constexpr uint32_t kFlushMerge3d = 1u << 23, kFlushIntf = 1u << 31;
 constexpr uint32_t kDpPhySelect = 1u | 2u << 3 | 1u << 6 | 2u << 9;   // INTF0 to PHY0, INTF1 to PHY1, and back
 constexpr uint32_t kFetchLines = 24;                 // catalog intf_0 prog_fetch_lines_worst_case
 constexpr uint32_t kConfigActive = 1u << 29 | 1u << 30, kConfigFetch = 1u << 31, kConfig2DataHctl = 1u << 4;
+constexpr uint32_t kConfig2Wide = 1u;   // dpu_hw_intf.c INTF_CFG2_DATABUS_WIDEN
 constexpr uint32_t kPanelFormat8 = 0x213f, kUnderflow = 0xff;
 
 constexpr uint64_t ctl(uint32_t off) { return kMdp + kCtlBase + kCtlStride * kCtl + off; }
@@ -48,8 +49,16 @@ struct Layout {
 };
 
 template <class Hw>
-void timing(Hw &hw, const Sm8750DpuTiming &t)
+void timing(Hw &hw, Sm8750DpuTiming t)
 {
+  // dpu_encoder_phys_vid.c: align DP data to the bottom right, then count pairs at the interface only.
+  if (t.wideBus()) {
+    t.hbp = (t.hbp + t.hfp) / 2;
+    t.vbp += t.vfp;
+    t.hfp = t.vfp = 0;
+    t.hsync /= 2;
+    t.width /= 2;
+  }
   const uint32_t htotal = t.htotal(), vtotal = t.vtotal(), left = t.hsync + t.hbp, above = t.vsync + t.vbp;
   const uint32_t across = (left + t.width - 1) << 16 | left, first = above * htotal + left;
   hw.wr(intf(kIntfHsyncCtl), htotal << 16 | t.hsync);
@@ -67,7 +76,7 @@ void timing(Hw &hw, const Sm8750DpuTiming &t)
   hw.wr(intf(kIntfPolarity), uint32_t(t.vsyncLow) << 1 | uint32_t(t.hsyncLow));
   hw.wr(intf(kIntfCountEn), 3);
   hw.wr(intf(kIntfPanelFormat), kPanelFormat8);
-  hw.wr(intf(kIntfConfig2), kConfig2DataHctl);
+  hw.wr(intf(kIntfConfig2), kConfig2DataHctl | (t.wideBus() ? kConfig2Wide : 0));
   hw.wr(intf(kIntfDataHctl), across);
   hw.wr(intf(kIntfActDataHctl), 0);
   // The fetch of a frame starts in the front porch of the one before when sync and back porch are short for it.

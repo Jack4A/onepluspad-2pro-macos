@@ -106,6 +106,8 @@ struct Model {
   unsigned goodLanes = 4;
   uint8_t sinks = 1;
   bool linkLost = false, silent = false;
+  bool portChanged = false;
+  bool losePulse = false;   // one bad status before relock
   bool slipped = false;       // out of lock until the next training
   uint8_t pullAt = 0;         // the training pattern under which the plug is pulled
   uint8_t sinkPower = 2;
@@ -119,7 +121,7 @@ struct Model {
   Log log;
   bool held = false, powered = false, scanning = false, announced = false;
   Sm8750PortDisplay port{};   // what the port's owner made of the pins, AUX on the SBU pair with it
-  bool holdFails = false, startFails = false;
+  bool holdFails = false, startFails = false, rejectWide = false, videoTimeout = false;
   Sm8750DpuTiming scanned{};
   Sm8750DpDisplay shown{};
   bool soundAskedFor = false;
@@ -224,7 +226,7 @@ struct Model {
         if (o == kAux + kAuxTransCtrl && (v & kAuxGo)) transaction(v);
         if (o == kLink + kLinkStateCtrl && (v & kStateSendVideo)) {
           CHECK(on(DpBlock::DispCc, kCcDpPixel0) && !scanning);
-          intr2 |= kIntReadyForVideo;
+          if (!videoTimeout || !(reg(b, kP0 + kP0IntfConfig) & 0x10)) intr2 |= kIntReadyForVideo;
         }
         if (o == kLink + kLinkStateCtrl && (v & kStatePushIdle)) intr2 |= kIntIdleSent;
         if (o >= kLink && o < kP0) linkWrites.push_back({o - kLink, v});
@@ -303,8 +305,10 @@ struct Model {
       reply = {lanes, lanes, uint8_t(ok), 0, 0, 0};
     } else {
       CHECK(address == 0x200 && (size == 1 || size == 8));
-      const uint8_t lanes = lock() ? 0x77 : 0;
-      reply = {sinks, 0, lanes, lanes, uint8_t(lock()), 0, 0, 0};
+      const uint8_t lanes = lock() && !losePulse ? 0x77 : 0;
+      losePulse = false;
+      reply = {sinks, 0, lanes, lanes, uint8_t(lock() | (portChanged ? 0x40 : 0)), 0, 0, 0};
+      if (size == 8) portChanged = false;
       reply.resize(size);
     }
   }
@@ -415,7 +419,7 @@ struct Model {
       log.push_back("start " + std::to_string(timing->width));
       CHECK(!scanning && on(DpBlock::DispCc, kCcDpPixel0) && (reg(DpBlock::Dp, kLink + kLinkStateCtrl) & kStateSendVideo));
       scanned = *timing;
-      return scanning = !startFails;
+      return scanning = !startFails && !(rejectWide && timing->width == 5120);
     }
     if (op == kSm8750DpuOutputStop) {
       log.push_back("stop");

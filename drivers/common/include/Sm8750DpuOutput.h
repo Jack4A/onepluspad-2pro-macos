@@ -12,12 +12,17 @@
 #define kSm8750DpuOutputFunction "Sm8750DpuOutput"
 #define kSm8750DpuOutputVersion 1u
 
+namespace sm8750dp {
+constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.h DP_MAX_PIXEL_CLK_KHZ, after packing pairs
+}
+
 struct Sm8750DpuTiming {
   uint32_t width, hfp, hsync, hbp;
   uint32_t height, vfp, vsync, vbp;
   uint32_t pixelKhz;
   bool hsyncLow, vsyncLow;   // the pulse is low
   constexpr bool operator==(const Sm8750DpuTiming &) const = default;
+  constexpr bool wideBus() const { return pixelKhz > sm8750dp::kDpMaxPixelKhz; }
   constexpr uint32_t htotal() const { return width + hfp + hsync + hbp; }
   constexpr uint32_t vtotal() const { return height + vfp + vsync + vbp; }
 };
