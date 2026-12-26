@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "GpuUserClient.h"
+#include "Adreno830Scale.h"
 #include "Adreno830Status.h"
 #include "AppleARMIODevice.h"
 #include "GpuSurfaceCache.h"
@@ -79,6 +80,63 @@ IOReturn GpuSurfacePort(task_t task,OSObject *surface,uint32_t *name)
 {
     OSObject *root=surfaceRoot();
     return root?surfacePort(root,task,surface,name):kIOReturnNotReady;
+}
+
+/* Private to a display's presentation thread. Each retained scanout has one reusable IB and queue.
+ * The display drops the whole target, including its GPU mapping, if the DPU may still latch it. */
+IOReturn GpuDevice::scale(Sm8750GpuTarget &target,const Sm8750GpuScale *r)
+{
+    struct Scanout {
+        GpuConnection *client;
+        GpuQueueCreated queue;
+        GpuBoCreated commands,image;
+    };
+    auto *t=static_cast<Scanout *>(target.owner);
+    const auto discard=[&] {
+        if(t) {close(t->client);forget(t->client);delete t;t=nullptr;target={};}
+    };
+    if(!r) {discard();return kIOReturnSuccess;}
+    auto *surface=static_cast<OSObject *>(r->surface);
+    if(!surface || !r->valid(surfaceBytes(surface)))return kIOReturnBadArgument;
+    const uint64_t bytes=r->bytes(r->output(r->outWidth,r->outHeight),r->outHeight);
+    if(t && t->image.bytes!=bytes)discard();
+    IOReturn status;
+    if(!t) {
+        auto *page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,GpuPageBytes,GpuPageSize);
+        if(!page)return kIOReturnNoMemory;
+        memset(page->getBytesNoCopy(),0,GpuPageBytes);
+        t=new Scanout{};
+        if(!t || !(t->client=open(static_cast<GpuPage *>(page->getBytesNoCopy()),page,0,"DP A2D",true))) {
+            page->release();delete t;return kIOReturnNoMemory;
+        }
+        if((status=createQueue(t->client,&t->queue)) ||
+           (status=createBo(t->client,kernel_task,{0,GpuPageSize,GpuBoNew,GpuBoCached|GpuBoGpuReadOnly},&t->commands)) ||
+           (status=createBo(t->client,kernel_task,{0,bytes,GpuBoNew,GpuBoNoCpu},&t->image))) {
+            discard();return status;
+        }
+        GpuHeld held(lock_);
+        target={t,entryLocked(t->client,t->image.handle,1u<<GpuHandleEntry::Buffer)->buffer->memory.descriptor()};
+    }
+
+    GpuConnection *c=t->client;
+    GpuBoCreated src{};
+    surface->retain();  /* useSurface consumes this reference and accounts for getAllocOffset once. */
+    status=useSurface(c,surface,surfaceMemory(surface),surfaceOffset(surface),surfaceBytes(surface),&src);
+    if(status)return status;
+    const auto &ib=t->commands;
+    const size_t count=(src.iova%(r->pixels.flagsBytes?4096:64))?0:
+        adreno830Scale(*r,src.iova,t->image.iova,reinterpret_cast<uint32_t *>(ib.cpu),ib.bytes/sizeof(uint32_t));
+    const struct {GpuSubmit submit;GpuIb ib;GpuSurfaceUse read;} job={
+        {t->queue.handle,1,1,0,0},{ib.iova,uint32_t(count),GpuIbBegins},{src.handle,GpuSurfaceRead,0}};
+    uint64_t value=0;
+    status=count?submit(c,&job,sizeof job,&value):kIOReturnBadArgument;
+    closeHandle(c,src.handle);
+    if(status)return status;
+    /* As for waitSurface, do not return the swap's pages while hardware can still read them.
+     * A skipped job signals the queue too. Its destination must never be presented. */
+    status=sleep(&c->slots.waiting,nullptr,UINT64_MAX,[&]{return c->slots.load(t->queue.value_slot)>=value;});
+    if(status || c->slots.load(t->queue.fault_slot)==value) {discard();return kIOReturnIOError;}
+    return kIOReturnSuccess;
 }
 
 /* An event on its way to another task: what the send right names. */

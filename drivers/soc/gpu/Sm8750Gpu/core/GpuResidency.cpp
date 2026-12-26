@@ -164,6 +164,11 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
     IOMemoryDescriptor *memory=nullptr;
     uint64_t offset=0,bytes=0;
     if(!services.surface(task,id,&surface,&memory,&offset,&bytes))return kIOReturnNotFound;
+    return useSurface(c,surface,memory,offset,bytes,out);
+}
+IOReturn GpuDevice::useSurface(GpuConnection *c,void *surface,IOMemoryDescriptor *memory,uint64_t offset,uint64_t bytes,GpuBoCreated *out)
+{
+    const GpuServices &services=config_.services;
     void *const watch=services.surface_watch(surface);  /* the surface's own for this device, however often it is imported */
     if(!watch) {services.surface_done(surface,nullptr);return kIOReturnNoMemory;}
     const uint64_t into=offset%GpuPageSize;

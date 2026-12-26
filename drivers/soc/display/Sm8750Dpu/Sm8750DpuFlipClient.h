@@ -22,10 +22,11 @@
 
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
-#define kSm8750DpuFlipVersion 8u
+#define kSm8750DpuFlipVersion 9u
 
 // The output every request names: the panel, or the display on the USB-C port (Sm8750DpuOutput.h starts and stops it). A board without
 // [display.external] has only the first.
+constexpr uint32_t kSm8750DpuExternalScale = 2;   // IOMFB source/destination limit in either direction
 enum Sm8750DpuOutputId : uint32_t { kSm8750DpuPanel = 0, kSm8750DpuExternal = 1 };
 
 // Hardware vsync subscription and vblank keep-alive for NativeGopDisplay. Non-blocking; safe to call from the
@@ -43,6 +44,7 @@ enum Sm8750DpuVsyncOp : uint32_t {
   kSm8750DpuVsyncQuery = 3,      // read latest (timestampAbs, seq, irqLive, active) without mutating state
 };
 
+// On DP (0, 0) requests re-presentation of the current desktop for a pipe handoff. It is not a vblank.
 typedef void (*Sm8750DpuVsyncCallback)(void *context, uint64_t timestampAbs, uint64_t seq);
 
 struct Sm8750DpuVsyncRequest {
@@ -118,7 +120,7 @@ struct Sm8750DpuCursorRequest {
 struct Sm8750DpuFlipRequest {
   uint32_t size;              // sizeof(Sm8750DpuFlipRequest)
   uint32_t version;           // kSm8750DpuFlipVersion
-  uint32_t output;            // Sm8750DpuOutputId; the external one's surface has the size of its mode, and none is black
+  uint32_t output;            // Sm8750DpuOutputId; the external one can scale, and none is black
   // in (keepBase != 0: keep current flipped base surface and update cursor only; single-half pure coordinate moves
   //     arm the single 32-bit OUT_XY write + CTL_FLUSH without blocking for VSYNC and return latched == 0 to coalesce
   //     with the next VSYNC or desktop flip, while in-place redraws, slot/shape changes, seam/clip changes and hides
@@ -144,6 +146,7 @@ struct Sm8750DpuFlipRequest {
   uint32_t latched;           // 1 only after a new target latched synchronously; 0 for a reshow or non-blocking pure cursor move
   uint64_t latchTimeAbs;      // mach_absolute_time() of the hardware vsync IRQ that latched this flip (0 if reshow/non-blocking/polled)
   uint64_t latchSeq;          // hardware vsync sequence number at latch (0 if none)
+  uint32_t outputWidth, outputHeight;   // DP base: reject stale destinations across a modeset
 };
 
 inline bool sm8750DpuFlipResultFits(uint32_t bytes)

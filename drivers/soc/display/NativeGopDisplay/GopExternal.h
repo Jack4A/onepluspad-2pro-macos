@@ -2,6 +2,7 @@
 // The display on the USB-C port (Sm8750DpClient.h) as IOMobileFramebuffer wants it told.
 #pragma once
 #include <Sm8750DpClient.h>
+#include <Sm8750GpuScale.h>
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"
 
 namespace gopexternal {
@@ -31,6 +32,21 @@ constexpr bool settled(bool frame, uint32_t result)
     return !frame || result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
 }
 
+// The copy thread, after a non-GPU flip. A scaled desktop may need A2D again when the panel
+// takes its pipes back. Keep one retired destination, never a front still being scanned.
+// A cursor or a failed flip says nothing about the base. A reshow cannot retire a new front.
+template <class Release>
+void retireBlit(Sm8750GpuTarget &front, Sm8750GpuTarget &back, const Sm8750DpuFlipRequest &flip, bool scaled, Release release)
+{
+    if (flip.keepBase || flip.result != kSm8750DpuFlipShown) return;
+    if (scaled && flip.latched && !back.owner) {
+        back = front;
+        front = {};
+    }
+    if (front.owner) release(front);
+    if (!scaled && back.owner) release(back);
+}
+
 // EDID's word for the vendor's three letters.
 constexpr uint32_t vendorNumber(const char (&v)[4]) { return (v[0] & 31u) << 10 | (v[1] & 31u) << 5 | (v[2] & 31u); }
 
@@ -47,6 +63,35 @@ inline Size largest(const Sm8750DpDisplay &d)
     }
     return s;
 }
+
+// WindowServer caches these at framebuffer startup, often with just the 1080p placeholder.
+// The port handles Studio Display's full 3200..6400 source range independently of EDID and timing.
+constexpr uint32_t kScale = kSm8750DpuExternalScale;
+inline Size sourceLimit(const Sm8750DpDisplay &d)
+{
+    Size size = largest(d);
+    if (size.width < 6400) size.width = 6400;
+    if (size.height < 3600) size.height = 3600;
+    return size;
+}
+
+struct Raster {
+    uint32_t width, height;
+    constexpr SurfacePixels pixels() const { return Sm8750GpuScale::output(width, height); }
+    constexpr uint64_t allocation() const { return surfaceAlign(Sm8750GpuScale::bytes(pixels(), height), 4096); }
+    constexpr bool valid() const { return Sm8750GpuScale::fits(width, height); }
+    void describe(Sm8750DpuFlipRequest &r, void *buffer) const
+    {
+        const auto p = pixels();
+        r.surface = r.memory = buffer;
+        r.width = r.sourceWidth = width;
+        r.height = r.sourceHeight = height;
+        r.rowBytes = p.bytesPerRow;
+        r.flagsBytes = p.flagsBytes;
+        r.flagsRowBytes = p.flagsBytesPerRow;
+        r.format = 0x42475241;   // BGRA
+    }
+};
 
 // WindowServer keeps a display's arrangement and mode under its UUID; Apple's drivers too make it of the EDID's identity.
 inline void uuid(const Sm8750DpDisplay &d, char (&out)[37])

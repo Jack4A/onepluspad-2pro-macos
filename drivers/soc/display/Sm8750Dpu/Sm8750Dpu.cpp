@@ -88,9 +88,13 @@ void sm8750dpu::panelBandwidth(uint32_t kbps)
   IOLockUnlock(gBandwidthLock);
 }
 #if SM8750_DPU_EXTERNAL
-void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t)
+void sm8750dpu::externalBandwidth(const Sm8750DpuTiming &t, uint32_t sw, uint32_t sh)
 {
-  const uint32_t kbps = t.pixelKhz ? uint32_t(uint64_t(t.pixelKhz) * t.width / t.htotal() * 4 * 120 / 100) : 0;   // as scanoutKbps
+  const uint64_t rate = t.pixelKhz ? uint64_t(t.pixelKhz) * (sw > t.width ? sw : t.width) / t.htotal() : 0;
+  // dpu_plane.c _dpu_plane_calc_bw: the SM8750 catalog asks for 35 lines of prefill.
+  const uint32_t blank = t.vtotal() - t.height;
+  const uint64_t bytes = (sh > t.height ? rate * sh / t.height : rate) * 4;
+  const uint32_t kbps = uint32_t((blank && blank < 35 ? bytes * 35 / blank : bytes) * 120 / 100);
   sm8750_bandwidth(SM8750_BANDWIDTH_EXTERNAL, kbps, kbps ? kScanoutPeakKbps : 0);
 }
 #endif

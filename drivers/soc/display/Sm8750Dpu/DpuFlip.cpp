@@ -386,8 +386,10 @@ class KernelHw {
   }
   uint32_t surfaceCacheMode(void *cookie)
   {
-#if SM8750_DPU_IOSURFACE_CACHE_MODE
     const Cookie *c = static_cast<Cookie *>(cookie);
+    if (c->surface == c->memory && OSDynamicCast(IOBufferMemoryDescriptor, c->memory))
+      return flip::bufferCacheMode(c->memory->getFlags());
+#if SM8750_DPU_IOSURFACE_CACHE_MODE
     const auto *surface = c->surface->metaCast("IOSurface");
     return surface ? ioSurfaceCacheMode(reinterpret_cast<const IOSurface *>(surface)) : 0;
 #else
@@ -492,6 +494,9 @@ constinit KernelHw gExternalHw;    // its tableMemory: the external output's
 constinit flip::Flipper<KernelHw, flip::ExternalOutput> gExternal(gExternalHw, gShared);
 IOLock *volatile gExternalLock;    // the external output's flips, start and stop; taken alone or before gLock
 volatile bool gExternalHeld;       // the DisplayPort driver works on hardware the display's power feeds; set only under gLock
+bool gReclaiming, gFourPipes;  // external lock, and the panel lock (atomic hint to skip a contended lock) respectively
+uint32_t gWideVote;              // source pixels per output frame, above the native vote
+sm8750irq::Waiter gReturned;
 sm8750irq::Waiter gPathReady;      // the panel's path serves (again)
 #endif
 IOLock *volatile gLock;
@@ -616,6 +621,8 @@ static IOReturn readShown(Engine &engine, IOLock *lock, Sm8750DpuScanoutRequest 
   uint64_t offset = 0;
   if (target.surface && engine.state == flip::State::ready && unsigned(shown) < smmu::kSlots)
     cookie = static_cast<Cookie *>(engine.slots.slot[shown].cookie);
+  // The diagnostic reader requires an IOSurface. Private A2D targets have no CPU mapping.
+  if (cookie && cookie->surface == cookie->memory) cookie = nullptr;
   if (cookie) {
     offset = target.flagsStride ? target.flags - Output::kSurfaces.iova(unsigned(shown))
                                 : (target.base - Output::kSurfaces.iova(unsigned(shown))) + uint64_t(target.sourceY) * target.stride + uint64_t(target.sourceX) * 4;
@@ -669,10 +676,56 @@ uint32_t flipPendingUnderruns(bool clear)
   return bits & flip::kUnderrunBits;
 }
 
+#if SM8750_DPU_EXTERNAL
+static bool externalClient(bool redraw)
+{
+  bool ready = false;
+  gExternalHw.withIntrLock([&] {
+    auto &v = gExternalHw.vsync;
+    ready = v.callback != nullptr;
+    if (ready && redraw) v.callback(v.context, 0, 0);
+  });
+  return ready;
+}
+static void panelDemand()
+{
+  const bool full = !gFlipper.fitsPair(gFlipper.mode, gFlipper.current.sourceHeight);
+  if (full == __atomic_load_n(&gFourPipes, __ATOMIC_RELAXED)) return;
+  __atomic_store_n(&gFourPipes, full, __ATOMIC_RELEASE);
+  if (!full && externalHeld()) externalClient(true);
+}
+
+// Called holding gLock, returns holding it. Only a transition to a four-pipe workload
+// can wait for the other output. Neither output lock is held during the redraw.
+static bool reclaim(unsigned mode, uint32_t sh)
+{
+  if (gPanelPaused || gFlipper.fitsPair(mode, sh)) return true;
+  if (!gFlipper.compact) return !gFlipper.unlatched;
+  IOLockUnlock(gLock);
+  IOLockLock(gExternalLock);
+  if (!gReclaiming && gExternal.scaleReady && gExternal.state == flip::State::ready) {
+    gReclaiming = true;
+    const auto seen = gReturned.now();
+    const bool sent = externalClient(true);
+    IOLockUnlock(gExternalLock);
+    if (sent) gReturned.wait(seen, gExternal.cfg.latchMs);   // at most one flip budget, never assume success
+    IOLockLock(gExternalLock);
+    gReclaiming = false;
+  }
+  IOLockLock(gLock);
+  const bool ok = !gPanelPaused && !gExternal.scaleReady && gFlipper.share(false);
+  IOLockUnlock(gExternalLock);
+  return ok;
+}
+#endif
+
 void flipPanelBegin()
 {
   if (IOLock *lock = __atomic_load_n(&gLock, __ATOMIC_ACQUIRE)) {
     IOLockLock(lock);
+#if SM8750_DPU_EXTERNAL
+    if (!gPanelPaused && externalHeld()) gFlipper.share(true);   // last opportunity before timing stops
+#endif
     // Drain the current flip, then reject new ones while the panel worker runs. A panel that was on is stopped at its rate.
     if (!__atomic_exchange_n(&gPanelPaused, true, __ATOMIC_ACQ_REL) && gBlock.mdss && gFlipper.state == flip::State::ready) gFlipper.hold();
     gHw.withIntrLock([] {
@@ -759,6 +812,13 @@ IOReturn modeFunction(unsigned mode)
   if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
   if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
   IOLockLock(gLock);
+#if SM8750_DPU_EXTERNAL
+  if (!gPanelPaused) gFlipper.settle();
+  if (gFlipper.unlatched || !reclaim(mode, gFlipper.current.sourceHeight)) {
+    IOLockUnlock(gLock);
+    return kIOReturnNotReady;
+  }
+#endif
   const unsigned from = gFlipper.mode;
   const bool asleep = gPanelPaused;
   const char *why = nullptr;
@@ -768,6 +828,9 @@ IOReturn modeFunction(unsigned mode)
     why = timing::change(io, unsigned(gFlipper.path.ctl), kModes[from], kModes[mode]);
     if (!why) gFlipper.mode = mode;
     gFlipper.vsyncOff();
+#if SM8750_DPU_EXTERNAL
+    panelDemand();
+#endif
   }
   IOLockUnlock(gLock);
   if (asleep) return kIOReturnNotReady;
@@ -795,7 +858,45 @@ static void externalFlip(Sm8750DpuFlipRequest &r, bool producerComplete)
   if (lock) IOLockLock(lock);
   if (lock && gExternal.state == flip::State::ready) {
     const bool before = gExternal.watching();
-    gExternal.request(r, producerComplete);
+    const auto &t = gExternal.layout.timing;
+    const bool base = !r.keepBase && r.surface;
+    const bool scaled = base && (r.sourceWidth != t.width || r.sourceHeight != t.height || r.sourceX || r.sourceY);
+    const uint32_t wide = scaled && (r.sourceWidth > t.width || r.sourceHeight > t.height) ?
+        (r.sourceWidth > t.width ? r.sourceWidth : t.width) * (r.sourceHeight > t.height ? r.sourceHeight : t.height) : 0;
+    if (gExternal.unlatched) gExternal.waitLatch(0, gExternal.pendingFlushMask);
+    gExternal.settle();
+    if (base && (r.outputWidth != t.width || r.outputHeight != t.height)) {
+      r.result = kSm8750DpuFlipPaused;
+    } else if (gExternal.unlatched) {
+      r.result = kSm8750DpuFlipLatch;
+    } else {
+      bool admit = !scaled;
+      if (scaled && !gReclaiming && gExternal.canScale(r.sourceWidth, r.sourceHeight) &&
+          !flip::checkSurface(r, t.width, t.height, smmu::kExternalSurfaces.slotBytes).result) {
+        if (!gExternal.scaleReady && !__atomic_load_n(&gFourPipes, __ATOMIC_ACQUIRE) && externalClient(false)) {
+          IOLockLock(gLock);
+          gExternal.scaleReady = gPanelPaused ? gFlipper.compact && !gFlipper.unlatched : gFlipper.share(true);
+          IOLockUnlock(gLock);
+        }
+        admit = gExternal.scaleReady;
+        if (admit && wide > gWideVote) {
+          externalBandwidth(t, r.sourceWidth, r.sourceHeight);
+          admit = !sm8750_bandwidth_settle();
+          if (admit) gWideVote = wide;
+          else externalBandwidth(t, gExternal.current.sourceWidth, gExternal.current.sourceHeight);
+        }
+      }
+      if (admit) gExternal.request(r, producerComplete);
+      else r.result = kSm8750DpuFlipSize;
+      if (!gExternal.unlatched && !gExternal.usingVig() && gExternal.scaleReady) {
+        gExternal.scaleReady = false;
+        gReturned.kick();
+      }
+      if (!r.keepBase && wide < gWideVote && r.result == kSm8750DpuFlipShown) {
+        externalBandwidth(t, r.sourceWidth, r.sourceHeight);
+        gWideVote = wide;
+      }
+    }
     if (gExternal.watching() && !before) gWatch.kick();
   } else {
     r.result = kSm8750DpuFlipPaused;
@@ -843,6 +944,10 @@ IOReturn outputFunction(Sm8750DpuOutputRequest *r)
       __atomic_store_n(&gExternalHeld, false, __ATOMIC_RELEASE);
       break;
     case kSm8750DpuOutputStart: {
+      if (gExternal.state == flip::State::failed && !gExternal.stop()) { result = kIOReturnTimeout; break; }
+      if (gExternal.state != flip::State::off) { result = kIOReturnNotReady; break; }
+      gWideVote = 0;
+      gExternal.scaleReady = false;
       if (!gExternal.pages) gExternal.pages = static_cast<uint64_t *>(IOMalloc(smmu::kExternalSurfaces.slotPages() * sizeof(uint64_t)));
       gExternal.cfg.watchS = gFlipper.cfg.watchS;
       gExternal.cfg.summaryS = gFlipper.cfg.summaryS;
@@ -856,8 +961,16 @@ IOReturn outputFunction(Sm8750DpuOutputRequest *r)
     }
     case kSm8750DpuOutputStop: {
       const bool clean = gExternal.stop();
-      externalBandwidth({});
       if (!clean) result = kIOReturnTimeout;
+      if (clean || !gExternal.scaleReady) {
+        gWideVote = 0;
+        gExternal.scaleReady = false;
+        gReturned.kick();
+        externalBandwidth({});
+        IOLockLock(gLock);
+        if (!gPanelPaused && gFlipper.compact) gFlipper.share(false);
+        IOLockUnlock(gLock);
+      }
       break;
     }
     default: result = kIOReturnBadArgument;
@@ -910,8 +1023,19 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
     IOLockUnlock(lock);
     return true;
   }
+#if SM8750_DPU_EXTERNAL
+  gFlipper.settle();
+  if (!r->keepBase && !reclaim(gFlipper.mode, r->sourceHeight)) {
+    r->result = kSm8750DpuFlipOff;
+    IOLockUnlock(lock);
+    return true;
+  }
+#endif
   const bool before = gFlipper.watching();
   gFlipper.request(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
+#if SM8750_DPU_EXTERNAL
+  panelDemand();
+#endif
   const bool after = gFlipper.watching();
   IOLockUnlock(lock);
   if (after && !before) gWatch.kick();

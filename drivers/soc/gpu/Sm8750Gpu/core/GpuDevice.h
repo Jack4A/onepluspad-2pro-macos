@@ -124,6 +124,8 @@ public:
     IOReturn wait(GpuConnection *,const void *input,size_t bytes);
     IOReturn closeHandle(GpuConnection *,uint64_t handle);
 
+    IOReturn scale(struct Sm8750GpuTarget &,const struct Sm8750GpuScale *);
+
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
     IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
@@ -189,6 +191,7 @@ private:
     IOReturn back(GpuBuffer *);                        /* wires and maps; the bytes are charged */
     void unback(GpuBuffer *);
     void destroy(GpuBuffer *);
+    IOReturn useSurface(GpuConnection *,void *,IOMemoryDescriptor *,uint64_t,uint64_t,GpuBoCreated *);
     IOReturn importSurface(GpuConnection *,void *task,uint32_t id,GpuBoCreated *);
     void askLocked(GpuSurface *,bool render_server);
     IOReturn pin(GpuSurface *);

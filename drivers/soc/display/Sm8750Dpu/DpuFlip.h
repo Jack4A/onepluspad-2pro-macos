@@ -211,13 +211,13 @@ constexpr uint32_t rectAddress(uint32_t offset, const Target &t)
 {
   return t.base + (offset / kSplashStride) * t.stride + offset % kSplashStride;
 }
-inline bool isScaled(const Target &t)
+inline bool isScaled(const Target &t, uint32_t w = kPanelWidth, uint32_t h = kPanelHeight)
 {
-  return t.surface && (t.sourceWidth != kPanelWidth || t.sourceHeight != kPanelHeight || t.sourceX || t.sourceY);
+  return t.surface && (t.sourceWidth != w || t.sourceHeight != h || t.sourceX || t.sourceY);
 }
-inline bool sameScale(const Target &a, const Target &b)
+inline bool sameScale(const Target &a, const Target &b, uint32_t w = kPanelWidth, uint32_t h = kPanelHeight)
 {
-  const bool sa = isScaled(a), sb = isScaled(b);
+  const bool sa = isScaled(a, w, h), sb = isScaled(b, w, h);
   if (!sa && !sb) return true;
   return sa == sb && a.sourceX == b.sourceX && a.sourceY == b.sourceY &&
          a.sourceWidth == b.sourceWidth && a.sourceHeight == b.sourceHeight;
@@ -438,6 +438,9 @@ class Flipper {
   smmu::CursorSlots cursorSlots;
   scale::Saved scaling[4];
   bool scaleReady = false;
+  bool compact = false;   // CTL0 uses only VIG0 and VIG2. CTL1 may borrow the other two after the latch.
+  static constexpr uint32_t loanFlush = 1u << kPipes[1].flushBit | 1u << kPipes[3].flushBit;
+  static constexpr uint32_t loanActive = 1u << kPipes[1].activeBit | 1u << kPipes[3].activeBit;
   ubwc::PlainRows plainRows[4];
   bool ubwcReady = false;
   bool cursorReady = false;
@@ -610,19 +613,105 @@ class Flipper {
   // On Erhai (dst_w = 848 per pipe, vtotal = 2480, 144 Hz), 150% (src_h = 3200 -> dst_h = 2400) needs 403.78 MHz raw /
   // 423.97 MHz adjusted. Boot leaves DISP_CC_MDSS_MDP_CLK fixed at SM8750's top OPP of 575 MHz (disp_cc_pll0 = 1725 MHz
   // div 3, MMCX NOM_L1), leaving 26.3% headroom with no runtime clock vote change required.
+  // One source across both mixers of each link. Use Erhai's measured stage 5 pair only.
+  static bool fitsPair(unsigned m, uint32_t sh)
+  {
+    const Mode &rate = kModes[m];
+    return uint64_t(kPanelWidth / 2) * modeVtotal(rate) * rate.hz * 105 * (sh > kPanelHeight ? sh : kPanelHeight)
+           <= uint64_t(kSm8750DpuMdpKhz) * 100000 * kPanelHeight;
+  }
+  void routePipes(uint32_t mask, uint32_t on)
+  {
+    constexpr uint32_t words[] = {kCtlFetchActive, kCtlPipeActive};
+    for (uint32_t off : words) {
+      const uint64_t reg = path.ctlPa() + off;
+      hw.wr(reg, (hw.rd(reg) & ~mask) | on);
+    }
+  }
+  bool share(bool enable) requires(Out::kPanel)
+  {
+    if (!scaleReady || state != State::ready || path.count != 4 || path.ctl || cfg.flush) return false;
+    settle();
+    if (unlatched || (enable && !fitsPair(mode, current.sourceHeight))) return false;
+    if (compact == enable) return true;
+    constexpr unsigned quarter = kPanelWidth / 4, stage = lmStage(5) + kLmFgSrcSel;
+    for (unsigned i = 0; i < 4; ++i) {
+      const auto &s = scaling[i];
+      const unsigned left = i & ~1u;
+      if (path.pipe[i].pipe != i || s.x != i * quarter || s.y || s.w != quarter || s.h != height ||
+          (enable && hw.rd(kMdp + kPipes[i].base + kOutXy) != (i - left) * quarter) ||
+          hw.rd(output::mixer(i, stage)) != (compact ? 0xc040u + left : 0x4140u + left * 257)) return false;
+    }
+    uint32_t mask = path.flushMask | loanFlush;
+    for (unsigned i = 0; i < 4; ++i) {
+      const unsigned left = i & ~1u;
+      hw.wr(output::mixer(i, stage), enable ? 0xc040u + left : 0x4140u + left * 257);
+      mask |= 1u << kLmFlushBit[i];
+      if (enable && i != left) continue;
+      const uint64_t b = kMdp + kPipes[i].base;
+      hw.wr(b + kOutSize, height << 16 | (enable ? 2 * quarter : quarter));
+      hw.wr(b + kOutXy, (i - left) * quarter);
+    }
+    routePipes(loanActive, enable ? 0 : loanActive);
+    compact = enable;
+    programmedValid = false;
+    const uint32_t all = path.flushMask | loanFlush;
+    path.flushMask = mask | cursor::kCtlFlushBit;
+    const bool ok = flushCombined(&current, nullptr).ok;
+    path.flushMask = enable ? all & ~loanFlush : all;
+    return ok;
+  }
+  bool canScale(uint32_t sw, uint32_t sh) const requires(!Out::kPanel)
+  {
+    const auto &t = layout.timing;
+    constexpr auto n = kSm8750DpuExternalScale;
+    return layout.mixers && sw >= width / n && sw <= n * width && sh >= height / n && sh <= n * height &&
+           uint64_t(t.pixelKhz) * layout.part() * 105 * (sh > height ? sh : height)
+           <= uint64_t(kSm8750DpuMdpKhz) * 100 * t.htotal() * height;
+  }
+  bool usingVig() const { return path.pipe[0].pipe == 1; }
+  void externalRoute(bool vig) requires(!Out::kPanel)
+  {
+    const uint32_t dma = layout.pipeBits(&Pipe::activeBit);
+    const bool pair = layout.mixers == 2;
+    const uint32_t active = pair ? loanActive : 1u << kPipes[1].activeBit;
+    routePipes(active | dma, vig ? active : dma);
+    path.flushMask = vig ? (pair ? loanFlush : 1u << kPipes[1].flushBit) : layout.pipeBits(&Pipe::flushBit);
+    const uint32_t sources = vig ? (pair ? 0x4341u : 0xc041u) : (pair ? 0x0100u : 0xc000u);
+    for (unsigned i = 0; i < layout.mixers; ++i) {
+      path.pipe[i].pipe = vig ? 1 + 2 * i : output::kPipe[i];
+      hw.wr(output::mixer(layout.first + i, lmStage(0) + kLmFgSrcSel), sources);
+      if (vig) {
+        const uint64_t b = kMdp + kPipes[path.pipe[i].pipe].base;
+        hw.wr(b + kOutSize, height << 16 | layout.part());
+        hw.wr(b + kOutXy, i * layout.part());
+      }
+    }
+    programmedValid = false;
+  }
   void programBase(const Target &t)
   {
-    const bool scaleChanged = !programmedValid || !sameScale(programmed, t);
+    const bool scaled = isScaled(t, width, height);
+    if constexpr (!Out::kPanel)
+      if (usingVig() != scaled) externalRoute(scaled);
+    const bool scaleChanged = !programmedValid || !sameScale(programmed, t, width, height);
     const bool compressed = t.flagsStride != 0;
     const bool layoutChanged = ubwcReady && (!programmedValid || compressed != (programmed.flagsStride != 0));
     if (layoutChanged && compressed)
       for (const ubwc::Word &w : ubwc::kMdssWords) hw.wr(kMdss + w.offset, w.value);
     for (unsigned i = 0; i < path.count; ++i) {
+      if (compact && (i & 1)) continue;
       const PipeState &ps = path.pipe[i];
       const uint64_t b = kMdp + kPipes[ps.pipe].base;
-      if (scaleReady && scaleChanged) {
-        if (isScaled(t)) {
-          const unsigned row = scale::program(hw, b, scaling[i], t.sourceWidth, t.sourceHeight, kPanelWidth, kPanelHeight,
+      if (scaleReady && scaleChanged && kPipes[ps.pipe].vig) {
+        auto s = scaling[i];
+        if (compact) {
+          s.w *= 2;
+          s.value[0] = height << 16 | s.w;
+          for (unsigned j = 5; j <= 11; j += 3) s.value[j] = s.value[0];
+        }
+        if (scaled) {
+          const unsigned row = scale::program(hw, b, s, t.sourceWidth, t.sourceHeight, width, height,
                                               t.sourceX, t.sourceY);
           // Read back what the scaler holds, so a log shows whether the table and filter landed.
           if (i == 0 && row < scale::kSepLuts)
@@ -630,7 +719,7 @@ class Flipper {
                     t.sourceHeight, row, hw.rd(b + 0xa04), hw.rd(b + scale::kLutCtrl), hw.rd(b + 0xb00),
                     hw.rd(b + 0xb40), hw.rd(b + 0xb80));
         } else
-          scale::restore(hw, b, scaling[i]);
+          scale::restore(hw, b, s);
       }
       if (layoutChanged) {
         if (compressed)
@@ -639,7 +728,7 @@ class Flipper {
           plainRows[i].restore(hw, b);
       }
       if (layoutChanged || (ubwcReady && scaleChanged))   // the scaler's words, just written, include it
-        hw.wr(b + kOpMode, plainRows[i].opMode | (scaleReady && isScaled(t) ? scale::kPixelExtension : 0) | (compressed ? ubwc::kOpModeDecompress : 0));
+        hw.wr(b + kOpMode, plainRows[i].opMode | (scaleReady && scaled ? scale::kPixelExtension : 0) | (compressed ? ubwc::kOpModeDecompress : 0));
       if (compressed) {
         hw.wr(b + kSrc2Addr, t.flags);
         hw.wr(b + kYStride1, t.flagsStride);
@@ -698,7 +787,10 @@ class Flipper {
   }
   Latch flushCombined(const Target *baseNext, const cursor::Target *curNext, int nextBaseSlot = -1, int nextCurSlot = -1)
   {
-    const uint32_t baseFlush = baseNext ? path.flushMask : 0u;
+    uint32_t baseFlush = baseNext ? path.flushMask : 0u;
+    if constexpr (!Out::kPanel)
+      if (baseNext && usingVig() != isScaled(*baseNext, width, height))
+        baseFlush |= (layout.mixers == 2 ? loanFlush : 1u << kPipes[1].flushBit) | layout.pipeBits(&Pipe::flushBit) | layout.mixerFlush() | cursor::kCtlFlushBit;
     const uint32_t curFlush = (curNext && cursorReady) ? cursor::flushMask(plane, cursorProgrammed, cursorProgrammedValid, *curNext) : 0u;
     const uint32_t mask = baseFlush | curFlush;
     if (!mask) {
@@ -817,6 +909,7 @@ class Flipper {
     if (!current.flagsStride) return;
     uint32_t bits = 0;
     for (unsigned i = 0; i < path.count; ++i) {
+      if (compact && (i & 1)) continue;
       const uint64_t at = kMdp + kPipes[path.pipe[i].pipe].base + kUbwcError;
       if (const uint32_t v = hw.rd(at) & ~ubwc::kErrorClear) {
         bits |= v;
@@ -1299,14 +1392,22 @@ class Flipper {
     const uint64_t t0 = hw.nowUs();
     r.latchUs = r.workUs = 0;
     if (state != State::ready) return refuse(r, kSm8750DpuFlipOff);
+    if constexpr (!Out::kPanel)
+      if (r.outputWidth != width || r.outputHeight != height) return refuse(r, kSm8750DpuFlipSize);
     const Need need = checkSurface(r, width, height, Out::kSurfaces.slotBytes);
     if (need.result != kSm8750DpuFlipShown) return refuse(r, need.result);
     if (r.flagsRowBytes && !ubwcReady) return refuse(r, kSm8750DpuFlipFormat);
     const uint32_t sw = r.sourceWidth ? r.sourceWidth : width, sh = r.sourceHeight ? r.sourceHeight : height;
     if (sw != width || sh != height || r.sourceX || r.sourceY) {
       if (!scaleReady) return refuse(r, kSm8750DpuFlipSize);
-      for (unsigned i = 0; i < path.count; ++i)
-        if (!scale::supported(scaling[i], sw, sh, kPanelWidth, kPanelHeight)) return refuse(r, kSm8750DpuFlipSize);
+      if constexpr (!Out::kPanel)
+        if (!canScale(sw, sh)) return refuse(r, kSm8750DpuFlipSize);
+      for (unsigned i = 0; i < path.count; ++i) {
+        if (compact && (i & 1)) continue;
+        auto s = scaling[i];
+        if (compact) s.w *= 2;
+        if (!scale::supported(s, sw, sh, width, height)) return refuse(r, kSm8750DpuFlipSize);
+      }
     }
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key == r.surface && slots.slot[i].key2 != r.memory) cleanEpochs[i] = {};
@@ -1542,7 +1643,7 @@ class Flipper {
     requires(!Out::kPanel)
   {
     const unsigned mixers = sm8750DpuMixers(t);
-    if (state == State::ready || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
+    if (state != State::off || !shared.smmuOn || !shared.tables.external || !pages || !mixers) return false;
     layout = {t, firstMixer, mixers};
     width = t.width;
     height = t.height;
@@ -1560,6 +1661,9 @@ class Flipper {
     }
     output::connect(hw, layout, cursorDefaults);
     for (unsigned i = 0; i < mixers; ++i) plainRows[i].capture(hw, kMdp + kPipes[output::kPipe[i]].base);
+    scaleReady = false;
+    for (unsigned i = 0; i < mixers; ++i)
+      scaling[i] = {{0, 0, plainRows[i].opMode}, i * layout.part(), 0, layout.part(), height, true};
     ubwcReady = cursorReady = true;
     current = programmed = Target{};   // nothing shown: the fill
     programmedValid = cursorProgrammedValid = true;
@@ -1579,18 +1683,26 @@ class Flipper {
   bool stop()
     requires(!Out::kPanel)
   {
-    if (state != State::ready) return true;
-    state = State::off;
+    if (state == State::off) return true;
+    // Return the VIGs while the pixel clock is still running, even if INTF0 subsequently sticks on.
+    if (state == State::ready && scaleReady) {
+      if (unlatched) waitLatch(0, pendingFlushMask);
+      settle();
+      Sm8750DpuFlipRequest back{};
+      if (!unlatched && toBoot(back) == kSm8750DpuFlipShown) scaleReady = false;
+    }
+    state = State::failed;
     hw.withIntrLock([&] { vblank.disable(); });
     writeEn(0);
-    const bool ok = output::disconnect(hw, layout, cfg.latchMs);
+    if (!output::disconnect(hw, layout, cfg.latchMs)) return false;
+    state = State::off;
     irqClear(Out::kVsync | Out::kUnderrun);
     slots.shown = slots.pending = cursorSlots.shown = cursorSlots.pending = -1;
     for (unsigned i = 0; i < smmu::kSlots; ++i)
       if (slots.slot[i].key) evict(i);
     for (unsigned i = 0; i < smmu::kCursorSlots; ++i)
       if (cursorSlots.slot[i].key) evictCursor(i);
-    return ok;
+    return true;
   }
 
   // At most one line per cfg.summaryS, and only when something happened in it (or force).

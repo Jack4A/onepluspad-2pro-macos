@@ -21,7 +21,7 @@
 // ADT, where another display driver owns the nub); the refusal strings below still name the VM-era display kext of that case.
 //
 // A second instance is the display on the USB-C port (fOutput; boot-arg sm8750-dp, a board with [display.external]): plugged while
-// Sm8750Dp has one, its frames always the DPU's own, for it has no framebuffer to compose into.
+// Sm8750Dp has one. The DMA pipes take the physical raster. Only scaled swaps need intermediate buffers.
 //
 // Every step logs "NativeGopDisplay: ..." (IOLog), so the pstore console mailbox of a headless boot tells how far it got.
 #include "IOMobileFramebufferABI.h"
@@ -392,6 +392,16 @@ private:
     IOReturn publishMode(unsigned int timingID);
     void askDisplayPort(Sm8750DpDisplayOp, bool on = false);
     void flipExternal(const Job &, bool finished, bool covered, bool *settled);
+    void publishExternalRaster_gated();
+    uint64_t fExternalRaster = 0;   // zero when unplugged
+    Sm8750GpuTarget fBack{}, fFront{};   // owned by the copy thread
+    uint64_t fGpuScaled = 0, fScaleErrors = 0;
+    void releaseTargets();
+    void retireDirect();
+    void releaseTarget(Sm8750GpuTarget &);
+    bool fMissedBlit = false;   // a failed GPU job is owed on the next swap, not on idle ticks
+    bool gpuFlip(IOSurface *, Sm8750DpuFlipRequest &, const gopcompose::BaseGeometry &, const gopexternal::Raster &,
+                 IOSurface *, const gopcompose::Overlay &, const Rect &);
     void countShown(const Job &, bool latched, uint64_t latchAbs);
     void releaseLayers();
     // The rate the display scans out at, told through every interface WindowServer reads (GopRefresh.h): the timing element,
@@ -420,7 +430,7 @@ private:
     struct BandWork;
     static void copyBandThreadMain(void *, wait_result_t);
     void composeBand(const gopcompose::RowSource &, const gopcompose::RowSource &, bool, bool, const gopcompose::Overlay &,
-                     const Rect &, const Rect &, const Job &, BandResult *, IOLock *, uint32_t *);
+                     const Rect &, const Rect &, const Job &, BandResult *);
     const uint8_t *surfaceBytes(IOSurface *, IOMemoryDescriptor *, bool *cached);
     void releaseSurfaceMaps();
     void stopCopies();
@@ -554,6 +564,7 @@ private:
     uint32_t fInFlightCount;          // fInFlight's count, read off the work loop
     volatile bool fLastFlipped;       // the job the swap waited for was flipped (flip mode)
     bool fFrameCovered;               // copy thread: the last frame's copy waited for its fence and saw it retired
+    bool fReroute = false;
     volatile bool fUnfinished;        // copy thread -> work loop: a swap's job was left undrawn (the GPU had not finished it): retry
     volatile uint64_t fAbortSerial;   // work loop -> copy thread: the refresh with this serial stops at its next row
     uint64_t fUnfinishedJobs, fRetries, fRefreshAborts;
@@ -644,7 +655,7 @@ private:
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
                  IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
-                 const Rect *cursorOnPanel = nullptr);
+                 const Rect *cursorOnPanel = nullptr, const gopexternal::Raster *staged = nullptr);
     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
@@ -1154,6 +1165,7 @@ void NativeGopDisplay::stop(IOService *provider)
     IOMobileFramebufferLegacy::stop(provider);
     stopCopies();
     stopSwapWaiters();
+    releaseTargets();
     releaseSurfaceMaps();
     if (fTables)
         IOFree(fTables, sizeof(gopcompose::Tables));
@@ -1252,6 +1264,7 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
         if (!createDisplayAttributes())
             return;
         fPlugged = true;
+        publishExternalRaster_gated();
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
                mode.timing.width, mode.timing.height, fRefreshHz);
@@ -1269,11 +1282,26 @@ void NativeGopDisplay::unplug_gated()
     if (!fPlugged)
         return;
     fPlugged = false;
+    publishExternalRaster_gated();
     fHwVsyncLive = false;
     hotPlug_notify(0);
     swap_begin_gated();   // a swap held for its time waited for a vsync that does not come any more
     releaseLayers();   // a job under way holds its own
+    fPipe.refreshLeft = 0;
     GOPLOG("external display: unplugged after %llu frames\n", fPresented);
+}
+
+// A disconnect need not deliver a black frame. Wake the owner to drop its mappings after any
+// in-flight GPU blit. A job queued before disconnect sees no raster until the next plug.
+void NativeGopDisplay::publishExternalRaster_gated()
+{
+    const uint64_t size = fPlugged ? (uint64_t(fVideo.v_width) << 32) | fVideo.v_height : 0;
+    __atomic_store_n(&fExternalRaster, size, __ATOMIC_RELEASE);
+    if (!size && fCopyLock) {
+        IOLockLock(fCopyLock);
+        IOLockWakeup(fCopyLock, &fSlot, true);
+        IOLockUnlock(fCopyLock);
+    }
 }
 
 void NativeGopDisplay::setExternalMode_gated(const Sm8750DpDisplay::Mode &mode)
@@ -1780,6 +1808,11 @@ void NativeGopDisplay::dpuVsyncDisable()
 void NativeGopDisplay::vsyncIrqCallback(void *context, uint64_t tsAbs, uint64_t seq)
 {
     auto *self = static_cast<NativeGopDisplay *>(context);
+    if (!tsAbs && !seq) {
+        __atomic_store_n(&self->fReroute, true, __ATOMIC_RELEASE);
+        if (self->fJobDone) self->fJobDone->interruptOccurred(nullptr, nullptr, 0);
+        return;
+    }
     const uint64_t prev = __atomic_load_n(&self->fVsyncAbs, __ATOMIC_RELAXED);
     uint32_t deltaUs = 0;
     if (prev && tsAbs > prev) {
@@ -2415,7 +2448,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
                                const gopcompose::BaseGeometry *geometry, bool keepBase,
                                IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                               const Rect *cursorOnPanel)
+                               const Rect *cursorOnPanel, const gopexternal::Raster *staged)
 {
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
@@ -2433,11 +2466,18 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
         GOPLOG("flips through %s: a 'BGRA' swap is shown by the DPU itself, the others are copied\n", dpu->getName());
     }
     *request = {};
+    request->result = kSm8750DpuFlipOff;
     request->size = sizeof(*request);
     request->version = kSm8750DpuFlipVersion;
     request->output = fOutput;
     request->keepBase = keepBase ? 1u : 0u;
-    if (!keepBase && surface) {
+    if (isExternal() && surface && !keepBase && geometry) {
+        request->outputWidth = staged ? staged->width : geometry->destination.w;
+        request->outputHeight = staged ? staged->height : geometry->destination.h;
+    }
+    if (staged) {
+        staged->describe(*request, fBack.memory);
+    } else if (!keepBase && surface) {
         const uint32_t format = ioSurfacePixelFormat(surface), planes = ioSurfacePlaneCount(surface);
         const bool own = format == gopcompose::kFormatBGRALossless && planes == 1;   // laid out as SurfacePixels.h says
         const SurfacePixels pixels = own ? planePixels(surface, 0) : SurfacePixels{ioSurfaceBaseOffset(surface), ioSurfaceBytesPerRow(surface), 4, 0, 0};
@@ -2486,8 +2526,10 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
         request->cursor.op = kSm8750DpuCursorHide;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kSm8750DpuFlipProducerComplete) : nullptr;
-    if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
+    if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess) {
+        request->result = kSm8750DpuFlipOff;
         return false;
+    }
     const bool idle = isExternal() && request->result == kSm8750DpuFlipPaused;
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && !idle && fRefusals++ < 8)
         GOPLOG("flip refused (%s): %llux%llu row %llu format %#x%s; %s\n", sm8750DpuFlipResultName(request->result),
@@ -2503,6 +2545,9 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
 {
     auto *display = static_cast<NativeGopDisplay *>(owner);
     IOLockLock(display->fCopyLock);
+    const bool reroute = __atomic_exchange_n(&display->fReroute, false, __ATOMIC_ACQUIRE) && display->fPlugged;
+    const bool queued = display->fSlot.busy;
+    if (reroute && queued) display->fSlot.job.kind = Job::kFull;  // a refresh would lose to a waiting cursor swap
     const bool wake = display->fPanelPower.wakeComplete;
     display->fPanelPower.wakeComplete = false;
     IOLockUnlock(display->fCopyLock);
@@ -2511,6 +2556,9 @@ void NativeGopDisplay::jobDoneAction(OSObject *owner, IOInterruptEventSource *, 
         if (display->fBacklightCallout)
             display->backlightCallout(true);
     }
+    Job refresh;
+    if (reroute && !queued && display->fPipe.currentJob(&refresh))
+        display->queueRefresh(refresh);
     if (display->completeInFlight() || wake)
         display->swap_begin_gated();
 }
@@ -2693,10 +2741,10 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
                 gopcompose::unfinishedBootBack(fPanel, job.refresh, fFlippedSurface, fFlippedGeometry, whole);
             bootBack = fallback.bootBack;
             if (fallback.bootBack) {  // flip mode: the swap completes, so the surface the DPU scans must not stay on the panel
-                if (fallback.preserve)
+                if (fallback.preserve && gopscale::identity(fFlippedGeometry, uint32_t(ioSurfaceWidth(fFlippedSurface)),
+                        uint32_t(ioSurfaceHeight(fFlippedSurface)), whole.w, whole.h))
                     compose(fallback.plan, fallback.job, fFlippedSurface, nullptr, gopcompose::Overlay{}, Rect{}, &preserved);
-                Sm8750DpuFlipRequest request;
-                dpuFlip(nullptr, &request);
+                retireDirect();
                 setFlippedSurface(nullptr, {});
                 fPanel.flipped = false;
                 fPanel.cursor = Rect();
@@ -2736,15 +2784,19 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         fullDue = jobStart - fLastFullCompose >= period;
     }
     const bool frameCovered = job.refresh ? fFrameCovered : covered;
+    const bool retryPending = __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
     gopcompose::Plan plan = gopscale::plan(fPanel, job, geometry, onPanel, whole, scaled, fFlipMode,
-                                           __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE),
+                                           retryPending || (fMissedBlit && job.kind == Job::kCursor),
                                            gopcompose::damageAllowed(fDamageMode && !fDamageAuditOff, frameCovered, fullDue),
                                            fHwCursor);
     Sm8750DpuFlipRequest request{};
     bool copied = false, latched = false;
+    const bool inset = scaled && !plan.cursorOnlyFlip && !(geometry.destination == whole);
     if (plan.tryFlip) {
         erhaiTrace(fTrace, kErhaiTraceFlipRequest, uint32_t(job.content));
-        const bool flipOk = dpuFlip(plan.cursorOnlyFlip ? nullptr : base, &request, frameCovered,
+        request.result = kSm8750DpuFlipOff;
+        const bool flipOk = inset ? covered && gpuFlip(base, request, geometry, {width, height}, cursor, o, onPanel)
+                                  : dpuFlip(plan.cursorOnlyFlip ? nullptr : base, &request, frameCovered,
                                     (!plan.cursorOnlyFlip && scaled) ? &geometry : nullptr,
                                     plan.cursorOnlyFlip, cursor, &o, &onPanel);
         erhaiTrace(fTrace, kErhaiTraceFlipDone, uint32_t(job.content), request.result | (request.latched ? 1u << 16 : 0u),
@@ -2754,8 +2806,11 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
             latched = request.latched != 0;
             fFlips++;
             if (!plan.cursorOnlyFlip) {
+                fMissedBlit = false;
                 setFlippedSurface(base, geometry);
-                if (scaled)
+                if (!inset && (fFront.owner || fBack.owner))
+                    releaseTargets();
+                if (scaled && !inset)
                     setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
             } else {
                 fCursorJobs++;
@@ -2770,8 +2825,20 @@ void NativeGopDisplay::runJob(const Job &job, bool finished, bool covered, uint3
         else if (plan.damage && !plan.count)
             fDamageNothing++;
     }
-    if (!*flipped && plan.count && base && compressed(base)) {   // the frame before stays; the next tick offers this one again
-        __atomic_store_n(&fUnfinished, true, __ATOMIC_RELEASE);
+    if (!*flipped && plan.count && base && (scaled || compressed(base))) {
+        // Even a refresh can have programmed a direct target that will latch late.
+        const bool lateDirect = !inset && request.result == kSm8750DpuFlipLatch;
+        if (!plan.cursorOnlyFlip && (lateDirect || (!job.refresh && fPanel.flipped && !fFront.owner))) {
+            retireDirect();
+            if (fFront.owner)
+                releaseTargets();
+            setFlippedSurface(nullptr, {});
+            fPanel = {};
+        }
+        // A format or geometry refusal cannot recover on a VBL tick.
+        const bool retry = plan.tryFlip && !(inset && covered && fMissedBlit) && (request.result == kSm8750DpuFlipOff || request.result == kSm8750DpuFlipLatch ||
+                                            request.result == kSm8750DpuFlipSlots || request.result == kSm8750DpuFlipClean);
+        __atomic_store_n(&fUnfinished, retry, __ATOMIC_RELEASE);
         return;
     }
     if (!*flipped && plan.count && compose(plan, job, base, cursor, o, onPanel, &copied)) {   // a refresh a swap cut short
@@ -2836,26 +2903,110 @@ void NativeGopDisplay::countShown(const Job &job, bool latched, uint64_t latchAb
     setProperty("frames-copied", fPresentedCopies, 64);
 }
 
-// One job of the external display: on it, or offered again at the next tick while the frame before stays.
+// Completing a swap lets WindowServer overwrite the previous direct surface. If the new
+// base was refused, first park on the boot buffer (DP: black). The DPU blocks for a
+// latch. A late latch still owns the old surface until a following flush settles it.
+void NativeGopDisplay::retireDirect()
+{
+    Sm8750DpuFlipRequest back{};
+    while (!dpuFlip(nullptr, &back) && back.result == kSm8750DpuFlipLatch) {
+        IOLockLock(fCopyLock);
+        const bool stop = fCopyStop || !fPanelPower.canPresent();
+        IOLockUnlock(fCopyLock);
+        if (stop || (isExternal() && !__atomic_load_n(&fExternalRaster, __ATOMIC_ACQUIRE)))
+            break;
+    }
+}
+
+void NativeGopDisplay::releaseTarget(Sm8750GpuTarget &target)
+{
+    if (target.owner)
+        fGpu->callPlatformFunction(kSm8750GpuScale, false, &target, nullptr, nullptr, nullptr);
+}
+
+void NativeGopDisplay::releaseTargets()
+{
+    releaseTarget(fBack);
+    releaseTarget(fFront);
+}
+
+bool NativeGopDisplay::gpuFlip(IOSurface *base, Sm8750DpuFlipRequest &request, const gopcompose::BaseGeometry &geometry,
+                               const gopexternal::Raster &raster, IOSurface *cursor, const gopcompose::Overlay &o, const Rect &onPanel)
+{
+    const auto &s = geometry.source, &d = geometry.destination;
+    const uint32_t format = ioSurfacePixelFormat(base);
+    const bool own = format == gopcompose::kFormatBGRALossless && ioSurfacePlaneCount(base) == 1;
+    const auto pixels = own ? planePixels(base, 0) : SurfacePixels{ioSurfaceBaseOffset(base), ioSurfaceBytesPerRow(base), 4, 0, 0};
+    Sm8750GpuScale draw{base, pixels, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)),
+                        raster.width, raster.height, {s.x, s.y, s.w, s.h}, {d.x, d.y, d.w, d.h}};
+    const IOReturn status = (own || format == gopcompose::kFormatBGRA)
+        ? fGpu->callPlatformFunction(kSm8750GpuScale, false, &fBack, &draw, nullptr, nullptr) : kIOReturnUnsupported;
+    fMissedBlit = status != kIOReturnSuccess;
+    if (status) {
+        request.result = kSm8750DpuFlipOff;
+        setProperty("gpu-scale-last-error", uint32_t(status), 32);
+        setProperty("gpu-scale-errors", ++fScaleErrors, 64);
+        return false;
+    }
+    if (!dpuFlip(base, &request, true, &geometry, false, cursor, &o, &onPanel, &raster)) {
+        // A timeout can latch later. The DPU keeps its own reference through retirement.
+        releaseTarget(fBack);
+        return false;
+    }
+    const auto retired = fFront;
+    fFront = fBack;
+    fBack = retired;
+    setProperty("frames-gpu-scaled", ++fGpuScaled, 64);
+    return true;
+}
+
+// The DPU validates the blit's physical dimensions again against the live timing before latching.
 void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered, bool *settled)
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
     Sm8750DpuFlipRequest request{};
-    request.result = kSm8750DpuFlipPaused;
-    if (finished) {
-        const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
+    request.result = kSm8750DpuFlipOff;
+    const uint64_t size = __atomic_load_n(&fExternalRaster, __ATOMIC_ACQUIRE);
+    if (!size) {
+        *settled = true;
+    } else if (finished) {
+        const gopexternal::Raster raster{uint32_t(size >> 32), uint32_t(size)};
+        const uint32_t width = raster.width, height = raster.height;
         gopcompose::Overlay o;
         overlayOf(cursor, job.x1, job.y1, &o);
         const Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
-        const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
-                                   : gopcompose::BaseGeometry{};
-        if (dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, cursor, &o, &onPanel)) {
+        const uint32_t sw = base ? uint32_t(ioSurfaceWidth(base)) : 0, sh = base ? uint32_t(ioSurfaceHeight(base)) : 0;
+        const auto geometry = base ? gopscale::resolve(job.geometry, sw, sh, width, height) : gopcompose::BaseGeometry{};
+        // A pointer arriving after a refused or cancelled base has that base in its snapshot.
+        // It can only retain the current scanout if the previous presentation finished.
+        const bool keep = job.kind == Job::kCursor && !fMissedBlit && !__atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE);
+        const bool scale = base && !keep && !gopscale::identity(geometry, sw, sh, width, height);
+        const bool full = fJobDone && geometry.destination == gopcompose::panelRect(width, height);
+        bool shown = (!scale || (full && covered)) && dpuFlip(base, &request, covered, &geometry, keep, cursor, &o, &onPanel);
+        // Only an admission refusal can be retried on A2D. A timed-out direct commit can still latch.
+        const bool gpu = scale && covered && (!full || (request.result >= kSm8750DpuFlipFormat && request.result <= kSm8750DpuFlipClean));
+        if (gpu)
+            shown = gpuFlip(base, request, geometry, raster, cursor, o, onPanel);
+        if (!gpu && (fFront.owner || fBack.owner))
+            gopexternal::retireBlit(fFront, fBack, request, scale, [this](Sm8750GpuTarget &t) { releaseTarget(t); });
+        if (shown) {
+            if (scale && !gpu)
+                setProperty("frames-dpu-scaled", ++fHardwareScaledFrames, 64);
+            fMissedBlit = false;
             fFlips++;
             if (request.latched)
                 countShown(job, true, request.latchTimeAbs);
         }
-        *settled = gopexternal::settled(base != nullptr, request.result);
+        const bool lateDirect = !gpu && request.result == kSm8750DpuFlipLatch;
+        if (!shown && !keep && (lateDirect || (!job.refresh && !fFront.owner)) && request.result != kSm8750DpuFlipPaused) {
+            retireDirect();
+            if (fFront.owner)
+                releaseTargets();
+        }
+        *settled = (gpu && fMissedBlit) || gopexternal::settled(base != nullptr, request.result);
+    } else if (!job.refresh && !fFront.owner) {
+        retireDirect();
     }
     __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
 }
@@ -2927,6 +3078,14 @@ void NativeGopDisplay::copyLoop()
 {
     IOLockLock(fCopyLock);
     while (!fCopyStop) {
+        if (isExternal() && !__atomic_load_n(&fExternalRaster, __ATOMIC_ACQUIRE) &&
+            (fFront.owner || fBack.owner || __atomic_load_n(&fUnfinished, __ATOMIC_ACQUIRE))) {
+            __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
+            IOLockUnlock(fCopyLock);
+            releaseTargets();
+            IOLockLock(fCopyLock);
+            continue;
+        }
         bool on;
         if (fPanelPower.begin(on)) {
             const uint32_t system = fPanelSystem, api = fPanelAPI;
@@ -3355,32 +3514,14 @@ struct NativeGopDisplay::BandWork {
 // description are immutable for the duration of the job.
 void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopcompose::RowSource &cursor, bool haveBase,
                                    bool haveCursor, const gopcompose::Overlay &o, const Rect &onPanel, const Rect &r,
-                                   const Job &job, BandResult *result, IOLock *, uint32_t *)
+                                   const Job &job, BandResult *result)
 {
     const uint64_t lineBytes = uint64_t(fVideo.v_width) * 4;
-    const auto geometry = gopscale::resolve(job.geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-    const bool scaled = haveBase && !gopscale::identity(geometry, base.width, base.height, uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-    const uint64_t scratchBytes = scaled ? gopcompose::max64(fVideo.v_width, base.width) * 8 : uint64_t(fVideo.v_width) * 8;
-    const uint64_t scaleBytes = scaled ? uint64_t(base.width) * 8 : 0;
-    const uint64_t mapBytes = scaled ? uint64_t(fVideo.v_width) * sizeof(gopscale::Axis) : 0;
-    auto *scaleRows = scaled ? static_cast<uint32_t *>(IOMalloc(scaleBytes)) : nullptr;
-    auto *xmap = scaled ? static_cast<gopscale::Axis *>(IOMalloc(mapBytes)) : nullptr;
-    gopscale::Rows scaleCache;
-    if (scaleRows) {
-        scaleCache.a = scaleRows;
-        scaleCache.b = scaleRows + base.width;
-    }
-    if (xmap) {
-        for (int32_t x = r.x; x < r.right(); ++x)
-            if (x >= geometry.destination.x && x < geometry.destination.right())
-                xmap[x] = gopscale::axis(x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
-    }
+    const uint64_t scratchBytes = uint64_t(fVideo.v_width) * 8;
     uint32_t *line = static_cast<uint32_t *>(IOMalloc(lineBytes));
     uint8_t *scratch = static_cast<uint8_t *>(IOMalloc(scratchBytes));
     uint32_t *overlayScratch = static_cast<uint32_t *>(IOMalloc(uint64_t(fVideo.v_width) * 4));
-    if (!line || !scratch || !overlayScratch || (scaled && (!scaleRows || !xmap))) {
-        if (scaleRows) IOFree(scaleRows, scaleBytes);
-        if (xmap) IOFree(xmap, mapBytes);
+    if (!line || !scratch || !overlayScratch) {
         if (line) IOFree(line, lineBytes);
         if (scratch) IOFree(scratch, scratchBytes);
         if (overlayScratch) IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
@@ -3394,17 +3535,12 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
             result->aborted = true;
             break;
         }
-        uint32_t count = 0;
-        if (scaled)
-            gopscale::row(line, scratch, y, r.x, static_cast<int32_t>(r.right()), base, geometry, xmap, scaleCache, *fTables);
-        else
-            count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
+        const uint32_t count = gopcompose::readBaseSpan(line, scratch, y, r.x, static_cast<int32_t>(r.right()), haveBase ? &base : nullptr);
         uint64_t now = mach_absolute_time(), ns = 0;
         absolutetime_to_nanoseconds(now - mark, &ns);
         result->readNs += ns;
         mark = now;
-        if (!scaled)
-            gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
+        gopcompose::convertBaseSpan(line, scratch, r.x, static_cast<int32_t>(r.right()), count, haveBase ? &base : nullptr, *fTables);
         if (haveCursor)
             gopcompose::blendOverlayRow(line, overlayScratch, y, r.x, static_cast<int32_t>(r.right()), &cursor, o, onPanel);
         // Sampling is done once the bands have joined, from the complete scanout row below.
@@ -3422,8 +3558,6 @@ void NativeGopDisplay::composeBand(const gopcompose::RowSource &base, const gopc
     }
     // Each worker drains its own WC stores before announcing completion to the copy thread.
     __asm__ volatile("dsb sy" ::: "memory");
-    if (scaleRows) IOFree(scaleRows, scaleBytes);
-    if (xmap) IOFree(xmap, mapBytes);
     IOFree(line, lineBytes);
     IOFree(scratch, scratchBytes);
     IOFree(overlayScratch, uint64_t(fVideo.v_width) * 4);
@@ -3433,7 +3567,7 @@ void NativeGopDisplay::copyBandThreadMain(void *arg, wait_result_t)
 {
     BandWork *w = static_cast<BandWork *>(arg);
     w->owner->composeBand(*w->base, *w->cursor, w->haveBase, w->haveCursor, w->overlay, w->onPanel, w->rect, w->job,
-                          w->result, w->doneLock, w->pending);
+                          w->result);
     IOLockLock(w->doneLock);
     if (*w->pending)
         --*w->pending;
@@ -3472,28 +3606,12 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
     const bool haveBase = base && openSource(base, &baseRows, &baseMap, true);
     const bool haveCursor = cursor && o.visible && !onPanel.empty() && openSource(cursor, &cursorRows, &cursorMap, false);
     if ((base && !haveBase) || (cursor && o.visible && !onPanel.empty() && !haveCursor)) return true;
-    const auto geometry = gopscale::resolve(job.geometry, baseRows.width, baseRows.height,
-                                            uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
-    const bool scaled = haveBase && !gopscale::identity(geometry, baseRows.width, baseRows.height,
-                                                        uint32_t(fVideo.v_width), uint32_t(fVideo.v_height));
     lap(prepareNs);
     if (baseMap.cached || cursorMap.cached) {   // native-gop-display-copy bit 1: the rows about to be read, from memory
         for (unsigned i = 0; i < plan.count; i++) {
             const Rect &r = plan.rect[i];
-            if (haveBase && baseMap.cached) {
-                if (scaled) {
-                    const Rect b = gopcompose::intersect(r, geometry.destination);
-                    if (!b.empty()) {
-                        const auto xx0 = gopscale::axis(b.x, geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
-                        const auto xx1 = gopscale::axis(int32_t(b.right() - 1), geometry.destination.x, geometry.destination.w, geometry.source.x, geometry.source.w);
-                        const auto yy0 = gopscale::axis(b.y, geometry.destination.y, geometry.destination.h, geometry.source.y, geometry.source.h);
-                        const auto yy1 = gopscale::axis(int32_t(b.bottom() - 1), geometry.destination.y, geometry.destination.h, geometry.source.y, geometry.source.h);
-                        invalidateRows(baseRows, xx0.lo, int64_t(xx1.hi) + 1, yy0.lo, int64_t(yy1.hi) + 1);
-                    }
-                } else {
-                    invalidateRows(baseRows, r.x, r.right(), r.y, r.bottom());
-                }
-            }
+            if (haveBase && baseMap.cached)
+                invalidateRows(baseRows, r.x, r.right(), r.y, r.bottom());
             const Rect c = gopcompose::intersect(r, onPanel);
             if (haveCursor && cursorMap.cached && !c.empty())
                 invalidateRows(cursorRows, int64_t(c.x) - o.x, c.right() - o.x, int64_t(c.y) - o.y, c.bottom() - o.y);
@@ -3575,13 +3693,13 @@ bool NativeGopDisplay::compose(const gopcompose::Plan &plan, const Job &job, IOS
         if (started) {
             thread_deallocate(thread);
         } else {
-            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i], bandLock, &pending);
+            composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[i].rect, job, &results[i]);
         }
     }
     if (bandCount) {
         works[0].sample = sample;
         works[0].thumb = thumb;
-        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0], bandLock, &pending);
+        composeBand(baseRows, cursorRows, haveBase, haveCursor, o, onPanel, works[0].rect, job, &results[0]);
     }
     if (bandLock) {
         IOLockLock(bandLock);
@@ -3863,7 +3981,7 @@ bool NativeGopDisplay::createDisplayAttributes()
     const Sm8750DpuTiming &preferred = fExternal.modes[0].timing;
     const uint32_t width = isExternal() ? preferred.width : static_cast<uint32_t>(fVideo.v_width);
     const uint32_t height = isExternal() ? preferred.height : static_cast<uint32_t>(fVideo.v_height);
-    const gopexternal::Size source = isExternal() ? gopexternal::largest(fExternal)
+    const gopexternal::Size source = isExternal() ? gopexternal::sourceLimit(fExternal)
                                                   : gopexternal::Size{sm8750dpu::kRenderMaxWidth, sm8750dpu::kRenderMaxHeight};
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
@@ -3972,7 +4090,7 @@ bool NativeGopDisplay::createDisplayAttributes()
         OSSafeReleaseNULL(pipeHeights);
         if (!pipeLimits)
             break;
-        const uint32_t scale = isExternal() ? 1 : 4;   // the external output's pipes do not scale
+        const uint32_t scale = isExternal() ? gopexternal::kScale : 4;
         if (!(appendNumber(scalingLimits, "RGBLayer_MinScaleFraction", scale) && appendNumber(scalingLimits, "RGBLayer_MaxScale", scale)))
             break;
         // Expose Layer 1 for the hardware cursor (<= 512x512, matching DpuCursor::kMaxDim) while keeping general RGB/YUV multi-plane off.
@@ -4070,6 +4188,7 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
         if (mode == &fExternal.modes[fExternal.current])
             return publishMode(timingID);
         setExternalMode_gated(*mode);
+        publishExternalRaster_gated();
         askDisplayPort(kSm8750DpSelect);
     } else {
         if (timingID == fTimingID)

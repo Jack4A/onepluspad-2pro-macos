@@ -41,27 +41,10 @@ static void testPlanPolicy()
     Plan newer = gopscale::plan(panel, retry, geometry, Rect{}, whole, true, true, true, false);
     CHECK(newer.tryFlip && newer.full && newer.count == 1);
 
-    // 2. Refusal / Sm8750Dpu off fallback: full-panel CPU composition, bootBack, and NO VBL retry spin.
-    PanelState fallbackPanel = panel;  // was previously flipped on DPU
-    Plan refused = gopscale::plan(fallbackPanel, frame, geometry, Rect{}, whole, true, true, false, false);
-    CHECK(refused.tryFlip && refused.full && refused.count == 1 && (refused.rect[0] == whole) && refused.bootBack);
-    // Simulate dpuFlip returning false -> CPU compose succeeds -> fUnfinished cleared (retryPending=false).
-    commitJob(fallbackPanel, refused, false, Rect{});
-    CHECK(!fallbackPanel.flipped && fallbackPanel.current);
-
-    // Subsequent VBL refresh ticks after fallback must NOT retry a doomed dpuFlip.
-    Plan postFallbackRefresh = gopscale::plan(fallbackPanel, retry, geometry, Rect{}, whole, true, true, false, false);
-    CHECK(!postFallbackRefresh.tryFlip && postFallbackRefresh.full && postFallbackRefresh.count == 1);
-
-    // With flip mode disabled altogether, scaled frames compose directly on CPU without tryFlip.
-    Plan flipOff = gopscale::plan(PanelState{}, frame, geometry, Rect{}, whole, true, false, false, false);
-    CHECK(!flipOff.tryFlip && flipOff.full && flipOff.count == 1);
-
-    // Separate cursor plane over a scaled frame composes on CPU and updates cursor rectangles cleanly.
+    // 2. No scaled flip with scanout disabled or a visible cursor without a hardware plane.
+    CHECK(!gopscale::plan(panel, frame, geometry, Rect{}, whole, true, false, false, false).tryFlip);
     const Rect cursorRect{100, 120, 64, 64};
-    Plan withCursor = gopscale::plan(fallbackPanel, frame, geometry, cursorRect, whole, true, true, false, false);
-    CHECK(!withCursor.tryFlip && withCursor.cursorForced && withCursor.full && withCursor.count == 1);
-    commitJob(fallbackPanel, withCursor, false, cursorRect);
+    CHECK(!gopscale::plan(panel, frame, geometry, cursorRect, whole, true, true, false, false).tryFlip);
     SwapLayers moveSwap;
     moveSwap.mask = 2;
     moveSwap.surface[1] = &cursorImg;
@@ -69,8 +52,11 @@ static void testPlanPolicy()
     moveSwap.y1 = 124;
     Job cursorJob = pipe.swapJob(moveSwap, true, &change);
     const Rect cursorMoved{108, 124, 64, 64};
-    Plan cursorOnly = gopscale::plan(fallbackPanel, cursorJob, geometry, cursorMoved, whole, true, true, false, false);
-    CHECK(!cursorOnly.tryFlip && !cursorOnly.full && cursorOnly.count == 1);
+    // After a latch refusal the next cursor-only swap has a snapshot of the missed frame.
+    Plan restore = gopscale::plan(panel, cursorJob, geometry, cursorMoved, whole, true, true, true, false, true);
+    CHECK(restore.tryFlip && restore.full && !restore.cursorOnlyFlip);
+    Plan nativeRestore = gopscale::plan(panel, cursorJob, {whole, whole}, cursorMoved, whole, false, true, true, true, true);
+    CHECK(nativeRestore.tryFlip && nativeRestore.full && !nativeRestore.cursorOnlyFlip && !nativeRestore.damage);
 
     // Hardware cursor enabled over QSEED-scaled desktop stays on DPU flip for both full and cursor-only swaps.
     PanelState hwScaledPanel;
@@ -86,11 +72,13 @@ static void testPlanPolicy()
     commitJob(hwScaledPanel, scaledCurHide, true, Rect{});
     CHECK(gopscale::plan(hwScaledPanel, cursorJob, geometry, Rect{}, whole, true, true, false, false, true).count == 0);
 
-    // Non-fullscreen destination does not try full-panel QSEED scanout, still composes on CPU.
+    // An inset destination needs a separate cursor plane for A2D.
     auto partial = geometry;
     partial.destination.w /= 2;
     Plan letterbox = gopscale::plan(PanelState{}, frame, partial, Rect{}, whole, true, true, false, false);
     CHECK(!letterbox.tryFlip && letterbox.full && letterbox.count == 1);
+    CHECK(gopscale::plan(PanelState{}, frame, partial, Rect{}, whole, true, true, false, false, true).tryFlip);
+    CHECK(!gopscale::plan(PanelState{}, frame, partial, Rect{}, whole, true, false, false, false, true).tryFlip);
 
     // 3. Default 200% (!scaled) equivalence to gopcompose::planJob across swap, damage, cursor and refresh.
     PanelState pMain, pScale;
@@ -138,40 +126,27 @@ static void testPlanPolicy()
     CHECK(!gopscale::identity(geometry, 3876, 2742, 3392, 2400));
 }
 
-static void testBilinearScaler()
+static void testPanelModes()
 {
-    Tables tables;
-    tables.init();
-    const uint32_t dw = 3392, dh = 2400;
-    const std::pair<uint32_t, uint32_t> modes[] = {
-        {4522, 3200}, {3876, 2742}, {3392, 2400}, {3016, 2134}, {2714, 1920},
-    };
-    for (auto [sw, sh] : modes) {
-        // Solid colour stays exact across all 5 HiDPI modes, and gradient endpoints stay monotonic.
-        std::vector<uint32_t> src(size_t(sw) * 4);
-        for (uint32_t y = 0; y < 4; ++y)
-            for (uint32_t x = 0; x < sw; ++x)
-                src[size_t(y) * sw + x] = 0xff224488u;
-        RowSource s{reinterpret_cast<const uint8_t *>(src.data()), uint64_t(sw) * 4, sw, 4, kFormatBGRA};
-        BaseGeometry g = gopscale::resolve({{0, 0, int32_t(sw), 4}, {0, 0, int32_t(dw), int32_t(dh)}}, sw, 4, dw, dh);
-        std::vector<gopscale::Axis> xmap(dw);
-        for (uint32_t x = 0; x < dw; ++x)
-            xmap[x] = gopscale::axis(int32_t(x), 0, int32_t(dw), 0, int32_t(sw));
-        std::vector<uint32_t> cacheBuf(size_t(sw) * 2), out(dw);
-        std::vector<uint8_t> raw(size_t(sw) * 8);
-        gopscale::Rows cache{cacheBuf.data(), cacheBuf.data() + sw, -1, -1};
-        for (int32_t y : {0, int32_t(dh / 2), int32_t(dh - 1)}) {
-            gopscale::row(out.data(), raw.data(), y, 0, int32_t(dw), s, g, xmap.data(), cache, tables);
-            CHECK(out[0] == 0xff224488u && out[dw / 2] == 0xff224488u && out[dw - 1] == 0xff224488u);
-        }
-        (void)sh;
+    const Rect whole = panelRect(3392, 2400);
+    for (int w : {2120, 2544, 2968, 3392, 3816}) {
+        Job frame;
+        frame.base = &w;
+        frame.kind = Job::kFull;
+        frame.flip = true;
+        const int h = w * 75 / 106;
+        const auto geometry = gopscale::resolve({}, w, h, 3392, 2400);
+        const bool native = gopscale::identity(geometry, w, h, 3392, 2400);
+        CHECK(native == (w == 3392));
+        const auto plan = gopscale::plan({}, frame, geometry, {}, whole, !native, true, false, false, true);
+        CHECK(plan.tryFlip && !plan.cursorOnlyFlip);
     }
 }
 
 int main()
 {
     testPlanPolicy();
-    testBilinearScaler();
-    std::printf("scaled retry, CPU bilinear fallback, no-VBL-spin and 200%% equivalence: %u failure(s)\n", failures);
+    testPanelModes();
+    std::printf("five panel modes, hardware retry and native equivalence: %u failure(s)\n", failures);
     return failures ? 1 : 0;
 }

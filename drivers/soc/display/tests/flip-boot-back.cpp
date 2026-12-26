@@ -96,36 +96,7 @@ static void testBootFramebufferPreservedNoBlackFlash()
             CHECK(px == framePixel);
     }
 
-    // Scaled HiDPI flip fallback: boot framebuffer starts all black, scaled source preserved via gopscale::row.
-    {
-        const uint32_t sw = 24, sh = 12, dw = 16, dh = 8;
-        const Rect whole = panelRect(dw, dh);
-        const BaseGeometry geom{panelRect(sw, sh), whole};
-        const uint32_t framePixel = 0xff44aa77u;
-        std::vector<uint32_t> flippedBuf(size_t(sw) * sh, framePixel);
-        std::vector<uint32_t> scanout(size_t(dw) * dh, kBlack);
-        PanelState panel;
-        panel.flipped = true;
-        const UnfinishedBootBack fb = unfinishedBootBack(panel, false, flippedBuf.data(), geom, whole);
-        CHECK(fb.bootBack && fb.preserve && !gopscale::identity(fb.job.geometry, sw, sh, dw, dh));
 
-        RowSource base{reinterpret_cast<const uint8_t *>(fb.job.base), uint64_t(sw) * 4, sw, sh, kFormatBGRA};
-        const BaseGeometry resolved = gopscale::resolve(fb.job.geometry, sw, sh, dw, dh);
-        std::vector<gopscale::Axis> xmap(dw);
-        for (uint32_t x = 0; x < dw; ++x)
-            xmap[x] = gopscale::axis(int32_t(x), resolved.destination.x, resolved.destination.w, resolved.source.x, resolved.source.w);
-        std::vector<uint32_t> cacheBuf(size_t(sw) * 2), line(dw);
-        std::vector<uint8_t> raw(size_t(sw) * 8);
-        gopscale::Rows cache{cacheBuf.data(), cacheBuf.data() + sw, -1, -1};
-        const Rect &r = fb.plan.rect[0];
-        for (int32_t y = r.y; y < r.bottom(); ++y) {
-            gopscale::row(line.data(), raw.data(), y, r.x, int32_t(r.right()), base, resolved, xmap.data(), cache, tables);
-            for (int32_t x = r.x; x < r.right(); ++x)
-                scanout[size_t(y) * dw + size_t(x)] = line[size_t(x)];
-        }
-        for (uint32_t px : scanout)
-            CHECK(px == framePixel);
-    }
 }
 
 static void testFlipSurfaceLifecycleAndMultiTimeout()
@@ -251,6 +222,6 @@ int main()
     testUnfinishedBootBackDecision();
     testBootFramebufferPreservedNoBlackFlash();
     testFlipSurfaceLifecycleAndMultiTimeout();
-    std::printf("flip boot-back no-black-flash: %u checks, %u failure(s)\n", checks, failures);
+    std::printf("flip boot-back and native preservation: %u checks, %u failure(s)\n", checks, failures);
     return failures ? 1 : 0;
 }

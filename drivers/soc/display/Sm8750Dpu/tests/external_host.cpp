@@ -51,7 +51,7 @@ struct Display : DpuModel {
   void latch()
   {
     for (const Pipe &p : kPipes)
-      if (flush1 >> p.flushBit & 1u) take(kMdp + p.base, 0x344);
+      if (flush1 >> p.flushBit & 1u) take(kMdp + p.base, p.vig ? 0x1000 : 0x344);
     for (unsigned m = 0; m < kLmCount; ++m)
       if (flush1 >> kLmFlushBit[m] & 1u) take(kMdp + kLmBase + kLmStride * m, 0x400);
     if (flush1 >> 17 & 1u) take(kC, 0x200);
@@ -73,15 +73,18 @@ struct Display : DpuModel {
   // The pixel a pipe has at column x (of the mixers it is staged in) and row y; false outside of it.
   bool pixel(unsigned id, uint32_t x, uint32_t y, uint64_t *pa)
   {
-    const Pipe &p = kPipes[4 + id];
+    const Pipe &p = kPipes[id >= 0x40 ? id - 0x40 : 4 + id];
     const uint64_t b = kMdp + p.base;
     const uint32_t size = now(b + kOutSize), at = now(b + kOutXy), source = now(b + kSrcXy);
     if (x - (at & 0xffffu) >= (size & 0xffffu) || y - (at >> 16) >= size >> 16) return false;
     if (!(now(kC + kCtlPipeActive) >> p.activeBit & now(kC + kCtlFetchActive) >> p.activeBit & 1u)) wrong("an idle pipe is staged");
-    if (now(b + kSrcSize) != size || now(b + cursor::kPixExt[0] + 8) != size) wrong("a pipe scales");
+    if (!p.vig && (now(b + kSrcSize) != size || now(b + cursor::kPixExt[0] + 8) != size)) wrong("a DMA pipe scales");
     *pa = 0;
     if (now(b + sm8750dpu::kSrcFormat) & output::kSolidFill) return true;
-    const uint32_t sx = x - (at & 0xffffu) + (source & 0xffffu), sy = y - (at >> 16) + (source >> 16), start = now(b + kSrc0Addr);
+    const auto sample = [&](uint32_t pos, uint32_t step) { return p.vig ? uint32_t(uint64_t(pos) * step >> 21) : pos; };
+    const uint32_t sx = sample(x - (at & 0xffffu), now(b + 0xa10)) + (source & 0xffffu);
+    const uint32_t sy = sample(y - (at >> 16), now(b + 0xa14)) + (source >> 16), start = now(b + kSrc0Addr);
+    if (p.vig && (!(now(b + 0xa04) & 1) || !now(b + 0xa10) || !now(b + 0xa14))) wrong("inactive scaler");
     if ((now(b + sm8750dpu::kSrcFormat) & ubwc::kFormatFrameMask) == ubwc::kFormatFrameUbwc) {
       for (const ubwc::Word &w : ubwc::kPipeWords)
         if (now(b + w.offset) != w.value || !(now(b + sm8750dpu::kOpMode) & ubwc::kOpModeDecompress)) wrong("compressed rows on a pipe set for plain ones");
@@ -127,7 +130,7 @@ struct Display : DpuModel {
             const uint32_t sources = now(lm + lmStage(stage) + kLmFgSrcSel);
             for (uint32_t s : {sources & 0xffu, sources >> 8 & 0xffu}) {
               if (s == 0xc0) continue;
-              if (s > 5) wrong("a stage names no DMA pipe");
+              if (s > 5 && s != 0x41 && s != 0x43) { wrong("unexpected pipe"); continue; }
               uint64_t pa;
               if (!pixel(s, x, y, &pa)) continue;
               auto &into = stage ? pointer : shown;
@@ -277,8 +280,8 @@ static_assert(output::Layout{k2160p60, 4, 2}.mixerFlush() == (1u << 10 | 1u << 2
 static Sm8750DpuFlipRequest outReq(FakeSurface *s, const Sm8750DpuTiming &t, uint32_t row = 0)
 {
   Sm8750DpuFlipRequest r = req(s, row ? row : t.width * 4);
-  r.width = t.width;
-  r.height = t.height;
+  r.outputWidth = r.width = t.width;
+  r.outputHeight = r.height = t.height;
   return r;
 }
 
@@ -406,9 +409,11 @@ static void testTrouble()
   p.dpu.ignoreFlush = false;
   p.run(1);
   CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.shows(b, t.width * 4) && p.out.st.lateLatches == 1);
-  // A timing engine that does not stop is told, and the windows go all the same.
+  // Retain the windows until stop and reset are both confirmed.
   p.dpu.stuck = true;
-  CHECK(!p.out.stop() && p.empty() && p.ext.liveCookies == 0);
+  CHECK(!p.out.stop() && !p.empty() && p.ext.liveCookies != 0);
+  p.dpu.stuck = false;
+  CHECK(p.out.stop() && p.empty());
   // Without the panel's translation, or tables of its own, there is no output.
   Pair none(false), bare(true, false);
   CHECK(!none.out.start(t, kExternalMixer) && none.dpu.frames1 == 0);
@@ -471,6 +476,110 @@ static void testPanel()
   CHECK(!alone.empty() && plain(alone) == plain(beside));
 }
 
+static void testLoan()
+{
+  constexpr Sm8750DpuTiming k2880p60{5120, 24, 96, 240, 2880, 48, 8, 6, 967330, false, true};
+  Pair p;
+  CHECK(p.out.start(k2880p60, kExternalMixer) && p.black());
+  CHECK(!p.panel.share(true));   // this model starts with independent selectors
+  constexpr auto stage = lmStage(5) + kLmFgSrcSel;
+  for (unsigned i = 0; i < 4; ++i) {
+    p.dpu.wr(output::mixer(i, lmStage(0) + kLmFgSrcSel), cursor::kNoSource);
+    p.dpu.wr(output::mixer(i, stage), i < 2 ? 0x4140 : 0x4342);
+    p.dpu.wr(kMdp + kPipes[i].base + kOutXy, (i % 2) * 848);
+  }
+  FakeSurface inner(0x910000000ull, 44u << 20), source(0x920000000ull, 76u << 20), dma(0x930000000ull, 58u << 20), arrow(0x940000000ull, 16384);
+  auto native = outReq(&dma, k2880p60);
+  const uint64_t xy = kMdp + kPipes[3].base + kOutXy;
+  p.dpu.wr(xy, 0);
+  CHECK(!p.panel.share(true) && !p.panel.compact);
+  p.dpu.wr(xy, 848);
+  p.dpu.latchNever = true;
+  CHECK(!p.panel.share(true) && p.panel.unlatched && !p.panel.share(true));
+  p.dpu.latchNever = false;
+  p.dpu.frame();
+  CHECK(p.panel.share(true) && !p.panel.unlatched);
+  CHECK(p.panel.share(false));
+  unsigned both = 0;
+  for (unsigned m : {0u, 1u, 2u}) {
+    p.panel.mode = m;
+    for (unsigned w : {2120u, 2544u, 2968u, 3392u, 3816u}) {
+      auto r = req(&inner, (w * 4 + 63) & ~63u);
+      r.width = r.sourceWidth = w;
+      r.height = r.sourceHeight = w * 75 / 106;
+      CHECK(p.panel.request(r) == kSm8750DpuFlipShown);
+      for (unsigned sw : {3200u, 4096u, 5120u, 5760u, 6400u}) {
+        auto q = outReq(&source, k2880p60, sw * 4);
+        q.width = q.sourceWidth = sw;
+        q.height = q.sourceHeight = sw * 9 / 16;
+        const bool fit = sw != 5120 && sw != 6400 && (m == 2 || (m == 0 && w <= 3392));
+        p.out.scaleReady = sw != 5120 && p.out.canScale(sw, q.height) && p.panel.share(true);
+        CHECK(p.out.scaleReady == fit);
+        if (!fit) {
+          if (sw != 5120) CHECK(p.out.request(q) == kSm8750DpuFlipSize);
+          CHECK(p.out.request(native) == kSm8750DpuFlipShown && p.shows(dma, 5120 * 4));
+          continue;
+        }
+        ++both;
+        CHECK(p.dpu.act(2, kOutSize) == (2400u << 16 | 1696u) && !p.dpu.act(2, kOutXy));
+        CHECK((p.dpu.act(2, kSrcXy) & 0xffffu) == w / 2);
+        q.outputWidth = 3840;
+        CHECK(p.out.request(q) == kSm8750DpuFlipSize);
+        q.outputWidth = 5120;
+        q.cursor = curReq(&arrow, 2540, 100);
+        CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.out.usingVig());
+        p.run(1);
+        CHECK(!p.dpu.pointer.empty() && p.dpu.problems.empty());
+        CHECK(!(p.dpu.rd(p.panel.path.ctlPa() + kCtlPipeActive) & p.dpu.now(Display::kC + kCtlPipeActive)));
+        // Recover the global Q21 starting coordinate independently from the fetch,
+        // preload and initial phase of each half. Both sides use one phase progression.
+        for (unsigned side : {0u, 1u}) {
+          const auto reg = [&](unsigned off) { return p.dpu.now(kMdp + kPipes[1 + 2 * side].base + off); };
+          const int64_t step = (int64_t(sw) << 21) / 5120;
+          const int64_t begin = reg(kSrcXy) & 0xffffu, pre = reg(0xa20) & 0xffu, left = reg(0x100) >> 8 & 0xffu;
+          const int64_t first = (begin - left + pre - 7) * scale::kUnitStep + reg(0xa90);
+          CHECK(reg(0xa10) == step && first == ((step - scale::kUnitStep) >> 1) + scale::kInitPhaseRound + 2560 * side * step);
+        }
+        CHECK((p.dpu.shown[{2560, 0}] == source.pages[sw * 2 / 4096] + sw * 2 % 4096));
+        CHECK(p.panel.request(r) == kSm8750DpuFlipShown);
+        CHECK(p.out.request(q) == kSm8750DpuFlipShown);
+        q.keepBase = 1;
+        q.cursor = curReq(&arrow, 2000, 80);
+        CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.out.usingVig());
+        p.dpu.ignoreFlush = true;
+        CHECK(p.out.request(native) == kSm8750DpuFlipLatch && p.out.unlatched);
+        p.dpu.ignoreFlush = false;
+        p.run(1);
+        p.out.settle();
+        CHECK(!p.out.unlatched && !p.out.usingVig() && p.shows(dma, 5120 * 4));
+        p.out.scaleReady = false;
+        CHECK(p.panel.share(false));
+        CHECK(p.dpu.act(3, kOutXy) == 848 && p.dpu.act(3, kOutSize) == (2400u << 16 | 848u));
+        CHECK(p.dpu.rd(output::mixer(3, stage)) == 0x4342);
+      }
+    }
+  }
+  CHECK(both == 27 && p.dpu.problems.empty() && p.panel.share(true));
+  p.out.scaleReady = true;
+  auto q = outReq(&source, k2880p60, 3200 * 4);
+  q.width = q.sourceWidth = 3200;
+  q.height = q.sourceHeight = 1800;
+  CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.out.usingVig());
+  p.dpu.stuck = true;
+  CHECK(!p.out.stop() && !p.out.scaleReady && !p.out.usingVig() && !p.empty());
+  CHECK(p.panel.share(false) && !p.out.start(k2880p60, kExternalMixer));
+  p.dpu.stuck = false;
+  CHECK(p.out.stop() && p.empty());
+  CHECK(p.out.start(k1080p60, kExternalMixer) && p.black() && p.panel.share(true));
+  p.out.scaleReady = true;
+  q = outReq(&source, k1080p60, 1280 * 4);
+  q.width = q.sourceWidth = 1280;
+  q.height = q.sourceHeight = 720;
+  CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.out.usingVig());
+  CHECK(p.dpu.now(Display::kC + kCtlPipeActive) == 1u << kPipes[1].activeBit);
+  CHECK(p.out.stop() && p.panel.share(false) && p.empty() && p.dpu.problems.empty());
+}
+
 int main()
 {
   testMode(k1440p60, 1);
@@ -479,6 +588,7 @@ int main()
   testTrouble();
   testVsync();
   testPanel();
+  testLoan();
   if (!failures) std::printf("Sm8750Dpu external output host tests: all passed\n");
   return failures != 0;
 }

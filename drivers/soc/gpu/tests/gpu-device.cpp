@@ -3,6 +3,8 @@
 #include "GpuRig.h"
 #include "A830Clock.h"
 #include "AdrenoPM4.h"
+#include "Adreno830Scale.h"
+#include <map>
 #include <atomic>
 #include <thread>
 
@@ -1048,10 +1050,56 @@ static void switching()
     CHECK(done({44,43}) && !rings.failed() && rig.faults.empty());
 }
 
+static void scanout()
+{
+    for(uint32_t w:{3200u,4096u,5760u,6400u})for(bool compressed:{true,false}) {
+        const uint32_t h=w*9/16;
+        const auto p=compressed?Sm8750GpuScale::output(w,h):SurfacePixels{0,w*4,4,0,0};
+        Sm8750GpuScale r{nullptr,p,w,h,5120,2880,{0,0,int(w),int(h)},{0,0,5120,2880}};
+        const uint64_t room=r.bytes(p,h);
+        CHECK(r.valid(room) && !r.valid(room-1));
+        auto bad=r;bad.pixels.offset=UINT64_MAX-63;CHECK(!bad.valid(room));
+        bad=r;--bad.pixels.bytesPerRow;CHECK(!bad.valid(room));
+        bad=r;bad.src.x=1;CHECK(!bad.valid(room));
+        bad=r;bad.dst.y=-1;CHECK(!bad.valid(room));
+        bad=r;++bad.pixels.flagsBytesPerRow;CHECK(!bad.valid(room));
+        uint32_t words[128]={};
+        AdrenoPM4Packet packets[64];
+        for(unsigned letterbox:{0u,1u}) {
+            if(letterbox) {r.dst={0,40,5120,2800};r.src={16,8,int(w)-32,int(h)-16};}
+            CHECK(r.valid(room));
+            const size_t n=adreno830Scale(r,0x100000000ull,0x200000000ull,words,128);
+            CHECK(n && !adreno830Scale(r,0x100000000ull,0x200000000ull,words,n-1));
+            size_t count=0;
+            CHECK(!AdrenoPM4Plan(words,n,packets,64,&count));
+            unsigned blits=0;
+            std::map<uint32_t,uint32_t> regs;
+            for(size_t i=0;i<count;++i) {
+                auto &pkt=packets[i];
+                const auto *data=words+pkt.header_word+1;
+                if(pkt.type==4)for(unsigned j=0;j<pkt.payload_words;++j)regs[pkt.identifier+j]=data[j];
+                if(pkt.type==7 && pkt.identifier==A8XX_PM4_CP_BLIT) {
+                    CHECK(data[0]==3 && (regs[0x8c00]&128)==(blits<letterbox?128u:0u));
+                    ++blits;
+                }
+            }
+            CHECK(blits==1+letterbox && words[n-1]==A8XX_EVENT_CCU_CLEAN_COLOR);
+            CHECK(regs[0x8500]==0xf03000 && regs[0x8c00]==regs[0x8500]);
+            CHECK(regs[0xb2c0]==(compressed?0x511330u:0x510430u) && regs[0xb2c1]==(w|h<<15));
+            CHECK(regs[0xb2c2]==p.offset && regs[0xb2c3]==1 && regs[0xb2c4]==w*32);
+            CHECK(regs[0xb2cb]==unsigned(compressed) && (regs[0xb2cc]&255)==p.flagsBytesPerRow/64);
+            CHECK(regs[0x8501]==letterbox*16*256 && regs[0x8502]==(w-letterbox*16-1)*256);
+            CHECK(regs[0x8505]==letterbox*40*65536 && regs[0x8506]==((2879-letterbox*40)*65536+5119));
+            CHECK(regs[0x8c17]==0x1330 && regs[0x8c18]==233472 && regs[0x8c19]==2 && regs[0x8c1a]==320);
+            CHECK(regs[0x8c20]==0 && regs[0x8c21]==2 && regs[0x8c22]==((456u<<11)|5u));
+        }
+    }
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    scanout();memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recovery();recoveryOfBoth();lostWriters();asleep();recovering();refusals();clocks();switching();
     a830HostShutdown();

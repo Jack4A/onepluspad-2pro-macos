@@ -158,9 +158,95 @@ static void testPixels()
   CHECK(bytesPerPixel(kFormatRGhA) == 8 && bytesPerPixel(kFormatBGRA) == 4 && bytesPerPixel(kFormatB3A8) == 4);
 }
 
+static void testRetiredBlit()
+{
+  int images[2];
+  Sm8750GpuTarget front{}, back{};
+  unsigned allocated = 0, released = 0;
+  auto release = [&](Sm8750GpuTarget &t) {
+    CHECK(t.owner && t.memory == t.owner);
+    t = {};
+    ++released;
+  };
+  auto present = [&](int *image) {
+    if (!back.owner) {
+      ++allocated;
+      back = {image, image};
+    }
+    CHECK(back.memory == image && back.owner != front.owner);
+    std::swap(front, back);
+  };
+  Sm8750DpuFlipRequest r{};
+  present(&images[0]);
+  r.result = kSm8750DpuFlipLatch;
+  gopexternal::retireBlit(front, back, r, true, release);
+  CHECK(front.owner == &images[0] && !back.owner && !released);
+  r.result = kSm8750DpuFlipShown;
+  r.latched = r.keepBase = 1;
+  gopexternal::retireBlit(front, back, r, false, release);
+  CHECK(front.owner == &images[0] && !back.owner && !released);
+  r.keepBase = 0;
+  gopexternal::retireBlit(front, back, r, true, release);
+  CHECK(!front.owner && back.owner == &images[0] && !released);
+  r.latched = 0;   // the same scaled surface again
+  gopexternal::retireBlit(front, back, r, true, release);
+  present(&images[0]);
+  CHECK(allocated == 1 && !back.owner && !released);
+  present(&images[1]);
+  r.latched = 1;
+  gopexternal::retireBlit(front, back, r, true, release);
+  CHECK(!front.owner && back.owner == &images[0] && released == 1);
+  present(&images[0]);
+  CHECK(allocated == 2);
+  gopexternal::retireBlit(front, back, r, true, release);
+  gopexternal::retireBlit(front, back, r, false, release);
+  CHECK(released == allocated && !front.owner && !back.owner);
+}
+
 // WindowServer's frames as IOSurface describes them.
 static void testSurfacePixels()
 {
+  const auto disconnected = gopexternal::nothing(1000);
+  const auto cached = gopexternal::sourceLimit(disconnected);
+  CHECK(disconnected.modes[0].timing.width == 1920 && cached.width == 6400 && cached.height == 3600);
+  Sm8750DpDisplay sink{};
+  sink.count = 2;
+  sink.modes[0].timing.width = 5120;
+  sink.modes[0].timing.height = 2880;
+  sink.modes[1].timing.width = 3840;
+  sink.modes[1].timing.height = 2160;
+  CHECK(gopexternal::sourceLimit(sink).width == 6400 && gopexternal::sourceLimit(sink).height == 3600);
+  std::swap(sink.modes[0], sink.modes[1]);
+  CHECK(gopexternal::sourceLimit(sink).width == cached.width && gopexternal::sourceLimit(sink).height == cached.height);
+  sink.count = 1;
+  CHECK(gopexternal::sourceLimit(sink).width == cached.width && gopexternal::sourceLimit(sink).height == cached.height);
+  for (const auto &raster : {gopexternal::Raster{5120, 2880}, gopexternal::Raster{3840, 2160}, gopexternal::Raster{1366, 768}}) {
+    Sm8750DpuFlipRequest r{};
+    int token;
+    raster.describe(r, &token);
+    CHECK(raster.valid() && r.surface == &token && r.memory == &token && r.format == kFormatBGRA);
+    CHECK(r.rowBytes % 64 == 0 && r.rowBytes >= r.width * 4 && r.rowBytes * r.height <= raster.allocation());
+    CHECK(r.flagsRowBytes && r.flagsBytes && r.flagsBytes + r.rowBytes * surfaceAlign(r.height, 16) <= raster.allocation());
+    CHECK(raster.allocation() % 4096 == 0 && raster.allocation() + 5 * 4096 <= (64u << 20));
+    CHECK(r.width == raster.width && r.height == raster.height && r.sourceWidth == r.width && r.sourceHeight == r.height);
+  }
+  CHECK((gopexternal::Raster{2160, 3840}.valid()) && !(gopexternal::Raster{5120, 3600}.valid()));
+  CHECK(!(gopexternal::Raster{6400, 3600}.valid()) && !(gopexternal::Raster{0, 0}.valid()));
+  // Metal and the display agree on UBWC when the allocation holds tiles, and otherwise plain rows.
+  for (unsigned w : {3200u, 3840u, 4096u, 5120u, 5760u, 6400u}) {
+    unsigned h = w * 9 / 16;
+    for (unsigned padded : {w, w + 64}) {
+      const uint64_t stride = 4 * padded;
+      const auto p = surfacePixels({4096, padded, h, stride, 4, 1, SurfaceCompressionAgx, 1, 128u << 20});
+      CHECK(p.flagsBytesPerRow && p.bytesPerRow == stride && p.offset == 4096 + p.flagsBytes);
+      const auto plain = surfacePixels({4096, padded, h, stride, 4, 1, SurfaceCompressionAgx, 1, 4096 + h * stride});
+      CHECK(!plain.flagsBytesPerRow && plain.offset == 4096 && plain.bytesPerRow == stride);
+    }
+  }
+  for (unsigned h : {1500u, 1800u, 2100u, 2400u, 2700u}) {
+    unsigned w = h * 106 / 75;
+    CHECK(surfacePixels({0, w, h, w * 4, 4, 1, SurfaceCompressionAgx, 1, 64u << 20}).flagsBytesPerRow);
+  }
   constexpr SurfacePixels rows = surfacePixels({4096, 3392, 2400, 13632, 4, 1, 0, 1, 32718848});
   static_assert(rows.offset == 4096 && rows.bytesPerRow == 13632 && rows.bytesPerPixel == 4 && !rows.flagsBytesPerRow);
   // The panel's, as WindowServer makes them: what Mesa's fdl6_layout_image and Linux's dpu_formats.c give for 3392 x 2400 in 4 bytes a pixel.
@@ -2417,6 +2503,7 @@ int main()
   testGeometry();
   testParallelRows();
   testPixels();
+  testRetiredBlit();
   testSurfacePixels();
   testOverlay();
   testCompose();

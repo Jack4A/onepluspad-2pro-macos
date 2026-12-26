@@ -90,9 +90,9 @@ struct Pool {
 constexpr unsigned kSlots = 4, kCursorSlots = 16;   // 16 windows cover WindowServer's cursor pool without live TLBIALL thrash
 constexpr Pool kSurfaces{0x10000000u, kSmmuSlotBytes, kSlots, kL3FirstPage};       // 64 MiB on Erhai: 32 tables a slot
 constexpr Pool kCursors{0x20000000u, 2u << 20, kCursorSlots, kSurfaces.endL3()};
-// 64 MiB hold a 3840x2160 frame with its flags and guard.
-constexpr Pool kExternalSurfaces{0x22000000u, 64u << 20, kExternal ? kSlots : 0, kCursors.endL3()};
-constexpr Pool kExternalCursors{0x32000000u, 2u << 20, kExternal ? kCursorSlots : 0, kExternalSurfaces.endL3()};
+// 80 MiB hold a 5760x3240 frame with its flags and guard.
+constexpr Pool kExternalSurfaces{0x22000000u, 80u << 20, kExternal ? kSlots : 0, kCursors.endL3()};
+constexpr Pool kExternalCursors{kExternalSurfaces.end(), 2u << 20, kExternal ? kCursorSlots : 0, kExternalSurfaces.endL3()};
 // Both contiguous: the panel's (146 pages, 584 KiB, on Erhai), and the external output's level 3, only where there is one to drive.
 constexpr unsigned kTablePages = kCursors.endL3(), kExternalTablePages = kExternalCursors.endL3() - kTablePages;
 constexpr uint64_t kTableBytes = uint64_t(kTablePages) * 4096, kExternalTableBytes = uint64_t(kExternalTablePages) * 4096;

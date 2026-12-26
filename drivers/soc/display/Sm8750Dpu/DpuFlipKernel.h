@@ -37,7 +37,7 @@ IOReturn steadyFunction(bool on);                           // Sm8750DpuSteady.h
 #if SM8750_DPU_EXTERNAL
 IOReturn outputFunction(Sm8750DpuOutputRequest *request);   // Sm8750DpuOutput.h
 bool externalHeld();         // it needs the display's power
-void externalBandwidth(const Sm8750DpuTiming &timing);      // Sm8750Dpu.cpp; no timing, none
+void externalBandwidth(const Sm8750DpuTiming &timing, uint32_t sw = 0, uint32_t sh = 0);      // Sm8750Dpu.cpp; no timing, none
 #endif
 
 // Serializes timing and PCC transactions with flips.
