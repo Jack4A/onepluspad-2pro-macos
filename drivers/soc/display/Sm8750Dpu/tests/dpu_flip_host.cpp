@@ -85,7 +85,7 @@ static void testTables()
     CHECK(c0.ok && c0.pa == 0x8e0000000ull && c1.ok && c1.pa == 0x8e0001000ull && cg.ok && cg.pa == 0x8c2000000ull);
     CHECK(!sm::mapSlot(t, sm::kCursors, sm::kCursorSlots, curPages, 2, 0x8c2000000ull, [&](const void *, size_t) {}, &why));
   }
-  CHECK(sm::kTablePages == 146 && sm::kExternalTablePages == (sm::kExternalSurfaces.slots ? 144 : 0) && sm::kSurfaces.iova(3) == 0x1c000000u && sm::kSurfaces.slotPages() == 16384);
+  CHECK(sm::kTablePages == 146 && sm::kExternalTablePages == (sm::kExternalSurfaces.slots ? 176 : 0) && sm::kSurfaces.iova(3) == 0x1c000000u && sm::kSurfaces.slotPages() == 16384);
   CHECK(sm::kCursorSlots == 16 && sm::kCursors.iova(0) == 0x20000000u && sm::kCursors.iova(1) == 0x20200000u &&
         sm::kCursors.iova(15) == 0x21e00000u && sm::kCursors.slotPages() == 512);
   CHECK(sm::kTcrS1 == 0x00800020u && sm::tcr2S1(5) == 0x00038005u && sm::tcrS2(5) == 0x00050060u);
@@ -898,6 +898,20 @@ static void testCheckSurface()
   CHECK(checkSurface(q).result == kSm8750DpuFlipShown);
   q.rowBytes = 0xffc0;
   CHECK(checkSurface(q).result == kSm8750DpuFlipSize);
+  // A 5760x3240 tiled allocation plus metadata and the guard fits only the external pool.
+  q = req(nullptr, 5760 * 4);
+  q.width = 5760;
+  q.height = 3240;
+  q.flagsRowBytes = 384;
+  q.flagsBytes = 0x4d000;
+  CHECK(checkSurface(q, 5760, 3240).result == kSm8750DpuFlipSize);
+  CHECK(checkSurface(q, 5760, 3240, sm::kExternalSurfaces.slotBytes).result == kSm8750DpuFlipShown);
+  q.width = 6400;
+  q.height = 3600;
+  q.rowBytes = 6400 * 4;
+  q.flagsRowBytes = 448;
+  q.flagsBytes = 0x64000;
+  CHECK(checkSurface(q, 6400, 3600, sm::kExternalSurfaces.slotBytes).result == kSm8750DpuFlipSize);
   // a raw '&BGA' request (its producer did not normalize it) is still refused by format, so it is copied
   q = req(nullptr);
   q.format = 0x26424741u;

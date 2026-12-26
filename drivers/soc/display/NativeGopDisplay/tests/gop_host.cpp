@@ -2381,6 +2381,26 @@ static void testExternal()
   CHECK(hertz(d.modes[0]) == 60);
   CHECK(findMode(d, 1002) == &d.modes[2] && !findMode(d, 999) && !findMode(d, 1003));
   CHECK(largest(d).width == 3840 && largest(d).height == 1440);
+  CHECK(sourceLimit(none).width == 6400 && sourceLimit(none).height == 3600);
+  // Decode the same byte pairs the display publishes, independent of EDID identity.
+  auto checkSizes = [&](uint32_t w, uint32_t h, const std::vector<unsigned> &widths) {
+    d.modes[0].timing.width = w;
+    d.modes[0].timing.height = h;
+    std::vector<unsigned> actual;
+    CHECK(recommendations(d.modes[0].timing, [&](const uint32_t *pair, unsigned bytes) {
+      const auto *p = reinterpret_cast<const uint8_t *>(pair);
+      CHECK(bytes == 8 && !p[0] && !p[1] && !p[4] && !p[5]);
+      unsigned x = p[2] * 256 + p[3], y = p[6] * 256 + p[7];
+      CHECK(x * h == y * w && !(x % 2) && !(y % 2));
+      actual.push_back(x);
+      return true;
+    }));
+    CHECK(actual == widths);
+  };
+  checkSizes(5120, 2880, {6400, 5760, 5120, 4096, 3200});
+  checkSizes(3840, 2160, {4800, 4320, 3840, 3072, 2400});
+  checkSizes(2560, 1600, {3200, 2880, 2560, 2048, 1600});
+  CHECK(!recommendations(d.modes[0].timing, [](const uint32_t *, unsigned) { return false; }));
   CHECK(settled(true, kSm8750DpuFlipShown) && settled(true, kSm8750DpuFlipPaused) && settled(false, kSm8750DpuFlipLatch));
   CHECK(!settled(true, kSm8750DpuFlipLatch) && !settled(true, kSm8750DpuFlipSize));
   char id[37], other[37];

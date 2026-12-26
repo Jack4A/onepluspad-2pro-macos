@@ -508,16 +508,23 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         base_digests = recipe_digests()
         modes = plistlib.loads((self.root / 'display-override.plist').read_bytes())['scale-resolutions']
         self.assertEqual([struct.unpack('>II', m) for m in modes],
-                         [(4522, 3200), (3876, 2742), (3392, 2400), (3016, 2134), (2714, 1920)])
-        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
-                                               'scales_percent = [150, 200, 250]'))
-        s = snap()
+                         [(3816, 2700), (3392, 2400), (2968, 2100), (2544, 1800), (2120, 1500)])
+
+        def check_display_only():
+            s = snap()
+            self.assertNotEqual(s['display'], base['display'])
+            for k in ('graphics', 'torch', 'dp', 'camera', 'thermal'):
+                self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
+
+        board_path.write_text(original.replace('[1908, 1350], ', ''))
+        check_display_only()
         digests = recipe_digests()
-        self.assertNotEqual(s['display'], base['display'])
         self.assertNotEqual(digests['Project'], base_digests['Project'])
         self.assertEqual(digests['Data'], base_digests['Data'])
-        for k in ('graphics', 'torch', 'dp', 'camera', 'thermal'):
-            self.assertEqual(s[k], base[k], f'{k} unexpectedly changed on [display.hidpi] edit')
+        board_path.write_text(original.replace('scales_percent = [150, 175, 200, 225, 250]',
+                                               'scales_percent = [150, 200, 250]'))
+        check_display_only()
+        self.assertEqual(recipe_digests(), base_digests)
 
     def test_each_part_of_the_metal_driver_rebuilds_only_what_holds_it(self):
         repo = cloned_repo(self.root, ['drivers', 'pins', 'tools', 'userland'])

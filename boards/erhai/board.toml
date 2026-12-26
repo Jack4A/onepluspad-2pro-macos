@@ -157,12 +157,11 @@ display_off_ms = 10
 sleep_in_ms = 65
 
 [display.hidpi]
-# Built-in Retina scaled modes (percent of the 3392x2400 panel, rounded to integer logical points
-# at 2x backing): native icon recommendations 250% -> 225% -> 200% (default) -> 175%, plus 150% in
-# the mode list. Vendor 0x610 and product 0x8750 match the DisplayVendorID-610 override directory.
+# Keep the panel's render budget separate from the five recommendations in Displays.
 vendor_id = 0x610
 product_id = 0x8750
 scales_percent = [150, 175, 200, 225, 250]
+logical_sizes = [[1908, 1350], [1696, 1200], [1484, 1050], [1272, 900], [1060, 750]]
 
 # The DisplayPort output of the USB-C port. The panel has mixers 0 to 3 with their DSPPs.
 [display.external]

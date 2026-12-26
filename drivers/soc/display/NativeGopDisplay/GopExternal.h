@@ -48,6 +48,36 @@ inline Size largest(const Sm8750DpDisplay &d)
     return s;
 }
 
+// Advertise the port budget even before plug so the placeholder cannot limit later modes.
+// A GPU source can be larger than the physical frame mapped for scanout.
+constexpr Size kSourceLimit{6400, 3600};
+inline Size sourceLimit(const Sm8750DpDisplay &d)
+{
+    Size size = largest(d);
+    if (size.width < kSourceLimit.width) size.width = kSourceLimit.width;
+    if (size.height < kSourceLimit.height) size.height = kSourceLimit.height;
+    return size;
+}
+
+// DisplayProductID-ae3e's first five scale-resolutions, relative to native pixels.
+// Round logical points before doubling so each backing has an integral 2x desktop.
+template <class Append>
+bool recommendations(const Sm8750DpuTiming &native, Append append)
+{
+    constexpr unsigned ratios[][2] = {{5, 4}, {9, 8}, {1, 1}, {4, 5}, {5, 8}};
+    Size last;
+    for (const auto &ratio : ratios) {
+        const auto backing = [&](uint32_t pixels) { return ((pixels * ratio[0] + ratio[1]) / (2 * ratio[1])) * 2; };
+        const Size size{backing(native.width), backing(native.height)};
+        if (!size.width || !size.height || size.width > kSourceLimit.width || size.height > kSourceLimit.height ||
+            (size.width == last.width && size.height == last.height)) continue;
+        const uint32_t pair[] = {__builtin_bswap32(size.width), __builtin_bswap32(size.height)};
+        if (!append(pair, sizeof pair)) return false;
+        last = size;
+    }
+    return true;
+}
+
 // WindowServer keeps a display's arrangement and mode under its UUID; Apple's drivers too make it of the EDID's identity.
 inline void uuid(const Sm8750DpDisplay &d, char (&out)[37])
 {

@@ -1251,6 +1251,16 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
         setExternalMode_gated(mode);
         if (!createDisplayAttributes())
             return;
+        OSArray *sizes = OSArray::withCapacity(5);
+        const bool published = sizes && gopexternal::recommendations(fExternal.modes[0].timing, [&](const uint32_t *pair, unsigned bytes) {
+                OSData *data = OSData::withBytes(pair, bytes);
+                const bool added = data && sizes->setObject(data);
+                OSSafeReleaseNULL(data);
+                return added;
+            }) && sizes->getCount() && setProperty("scale-resolutions", sizes);
+        if (!published)
+            GOPLOG("external display: no scale-resolutions published\n");
+        OSSafeReleaseNULL(sizes);
         fPlugged = true;
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
@@ -1270,6 +1280,7 @@ void NativeGopDisplay::unplug_gated()
         return;
     fPlugged = false;
     fHwVsyncLive = false;
+    removeProperty("scale-resolutions");
     hotPlug_notify(0);
     swap_begin_gated();   // a swap held for its time waited for a vsync that does not come any more
     releaseLayers();   // a job under way holds its own
@@ -3863,7 +3874,7 @@ bool NativeGopDisplay::createDisplayAttributes()
     const Sm8750DpuTiming &preferred = fExternal.modes[0].timing;
     const uint32_t width = isExternal() ? preferred.width : static_cast<uint32_t>(fVideo.v_width);
     const uint32_t height = isExternal() ? preferred.height : static_cast<uint32_t>(fVideo.v_height);
-    const gopexternal::Size source = isExternal() ? gopexternal::largest(fExternal)
+    const gopexternal::Size source = isExternal() ? gopexternal::sourceLimit(fExternal)
                                                   : gopexternal::Size{sm8750dpu::kRenderMaxWidth, sm8750dpu::kRenderMaxHeight};
     bool done = false;
     OSDictionary *attributes = OSDictionary::withCapacity(16), *product = OSDictionary::withCapacity(8);
