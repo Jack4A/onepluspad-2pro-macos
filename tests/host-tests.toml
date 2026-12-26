@@ -1069,6 +1069,18 @@ paths = ["pins/apple.lock.toml", "pins/kernel-build.lock.toml", "drivers/soc/wif
 run = "python3 -m unittest tests/build/test_desktop_collection.py"
 
 [[test]]
+name = "external-hidpi-profile"
+paths = ["userland/external-hidpi/", "tests/image/external_hidpi.m"]
+run = '''
+if [ "$(uname -s)" = Darwin ]; then
+  xcrun clang -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -fobjc-arc -framework Foundation -Iuserland/external-hidpi tests/image/external_hidpi.m -o "$OUT/t"
+  "$OUT/t"
+else
+  echo 'external-hidpi-profile requires macOS Foundation'
+fi
+'''
+
+[[test]]
 name = "build-cache"
 paths = ["tests/build/", "tools/build", "tools/build-support/", "tools/boot-build-kc.py", "tools/boot-switch/", "tools/installer-pack", "tools/installer/sparse.py", "tools/project_identity.py", "boards/erhai/board.toml", "boot/stage0/handoff.h", "image/org.erhai.boot-healthy.plist"]
 run = "python3 tests/build/test_build_cache.py"

@@ -61,6 +61,7 @@ static NSDictionary *current(CGDirectDisplayID d, NSString **connection, CacheSt
 
 static NSString *target(NSString *connection, CGDirectDisplayID d, NSDictionary *p) {
     NSMutableString *key = [NSMutableString stringWithFormat:@"%@/%u", connection, d];
+    [key appendFormat:@"/%@", [p[@"DisplayPixelDimensions"] base64EncodedStringWithOptions:0]];
     for (NSData *pair in p[@"scale-resolutions"]) [key appendFormat:@"/%@", [pair base64EncodedStringWithOptions:0]];
     return key;
 }

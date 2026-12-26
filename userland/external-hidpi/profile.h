@@ -13,7 +13,8 @@ static unsigned number(id a) {
 // Agree on the timing ID, the actual DP stream and the monitor identity.
 // The name in Sm8750Dp::publish may contain spaces. Match the last raster before the clock.
 static NSDictionary *profileFor(NSDictionary *fb, NSString *port, unsigned vendor, unsigned product) {
-    NSDictionary *props=dictionary(dictionary(fb[@"DisplayAttributes"])[@"ProductAttributes"]);
+    NSDictionary *attrs=dictionary(fb[@"DisplayAttributes"]);
+    NSDictionary *props=dictionary(attrs[@"ProductAttributes"]);
     unsigned idn=number(fb[@"DPTimingModeId"]);
     if(!vendor || vendor>0x7fff || !product || product>UINT16_MAX ||
        number(props[@"LegacyManufacturerID"])!=vendor || number(props[@"ProductID"])!=product || !idn)return nil;
@@ -46,6 +47,15 @@ static NSDictionary *profileFor(NSDictionary *fb, NSString *port, unsigned vendo
     unsigned maxW=number(array(limit[@"MaxSrcRectWidthForPipe"]).firstObject);
     unsigned maxH=number(array(limit[@"MaxSrcRectHeightForPipe"]).firstObject);
     unsigned maxArea=number(limit[@"MaxSrcRectTotal"]);
+    // NativeGopDisplay publishes the first EDID timing as the native raster.
+    // CoreDisplay needs that panel size even when the active stream differs.
+    NSDictionary *first=dictionary(array(fb[@"TimingElements"]).firstObject);
+    unsigned nw=number(attrs[@"NativeFormatHorizontalPixels"]);
+    unsigned nh=number(attrs[@"NativeFormatVerticalPixels"]);
+    if(!nw || !nh || nw>maxW || nh>maxH || (uint64_t)nw*nh>maxArea ||
+       nw!=number(dictionary(first[@"HorizontalAttributes"])[@"Active"]) ||
+       nh!=number(dictionary(first[@"VerticalAttributes"])[@"Active"]))return nil;
+    uint32_t native[2]={htonl(nw),htonl(nh)};
     // MonitorPanel trims the extremes on dense displays. Keep the wide
     // range and supply the intermediate 7/8 and 3/4 steps for its five tiles.
     const unsigned factors[][2]={{5,4},{9,8},{1,1},{7,8},{4,5},{3,4},{5,8}};
@@ -61,6 +71,7 @@ static NSDictionary *profileFor(NSDictionary *fb, NSString *port, unsigned vendo
     }
     if(sizes.count<5 || w>maxW || h>maxH || (uint64_t)w*h>maxArea)return nil;
     return @{@"DisplayVendorID":@(vendor),@"DisplayProductID":@(product),
+             @"DisplayPixelDimensions":[NSData dataWithBytes:native length:sizeof native],
              @"IOGFlags":@4,@"scale-resolutions":sizes};
 }
 static inline NSDictionary *externalProfile(NSDictionary *fb,NSString *port) {
