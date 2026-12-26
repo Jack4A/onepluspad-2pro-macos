@@ -2,6 +2,7 @@
 // The display on the USB-C port (Sm8750DpClient.h) as IOMobileFramebuffer wants it told.
 #pragma once
 #include <Sm8750DpClient.h>
+#include <Sm8750GpuScale.h>
 #include "../Sm8750Dpu/Sm8750DpuFlipClient.h"
 
 namespace gopexternal {
@@ -24,12 +25,61 @@ inline const Sm8750DpDisplay::Mode *findMode(const Sm8750DpDisplay &d, uint32_t 
 
 constexpr uint32_t hertz(const Sm8750DpDisplay::Mode &m) { return (m.refresh + 0x8000) >> 16; }
 
-// Whether a flip leaves nothing to do. An output that does not run is owed nothing: when it starts, the frame of the moment is brought
-// to it. Black is not offered twice either: there is no surface a retry could hold.
-constexpr bool settled(bool frame, uint32_t result)
+// Even turning a layer off must latch before the producer can write it again.
+// A paused output will be given the current frame on restart.
+constexpr bool settled(uint32_t result)
 {
-    return !frame || result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
+    return result == kSm8750DpuFlipShown || result == kSm8750DpuFlipPaused;
 }
+
+// A completed job can still leave the old producer on scanout. WindowServer may write
+// it again as soon as the replacing swap completes.
+template <class Queue>
+bool retire(Queue &queue, uint64_t done, typename Queue::Entry *entry, bool plugged, bool presented)
+{
+    return (!plugged || presented) && queue.popDone(done, entry);
+}
+
+struct Raster {
+    uint32_t width, height;
+    constexpr SurfacePixels pixels() const { return Sm8750GpuScale::output(width, height); }
+    void describe(Sm8750DpuFlipRequest &r, void *buffer) const
+    {
+        const auto p = pixels();
+        r.surface = r.memory = buffer;
+        r.width = r.sourceWidth = width;
+        r.height = r.sourceHeight = height;
+        r.rowBytes = p.bytesPerRow;
+        r.flagsBytes = p.flagsBytes;
+        r.flagsRowBytes = p.flagsBytesPerRow;
+        r.format = 0x42475241;   // BGRA
+    }
+};
+
+// Only the presentation thread owns these targets. The DPU holds its own reference to any
+// programmed buffer, including a pending flip that may latch after the caller times out.
+struct Scanout {
+    Sm8750GpuTarget front{}, back{};
+
+    template <class Draw, class Flip, class Release>
+    bool present(bool scale, bool covered, bool keep, Draw draw, Flip flip, Release release)
+    {
+        if (scale && (!covered || !draw(back) || !back.memory)) return false;
+        if (!flip(scale ? back.memory : nullptr)) {
+            if (scale) release(back);
+            return false;
+        }
+        if (scale) {
+            const auto retired = front;
+            front = back;
+            back = retired;
+        } else if (!keep) {
+            release(front);
+            release(back);
+        }
+        return true;
+    }
+};
 
 // EDID's word for the vendor's three letters.
 constexpr uint32_t vendorNumber(const char (&v)[4]) { return (v[0] & 31u) << 10 | (v[1] & 31u) << 5 | (v[2] & 31u); }

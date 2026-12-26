@@ -52,8 +52,11 @@ class DpOutput {
     bool on = demand.on;
     Sm8750DpuTiming mode = demand.mode;
     if (!port.hpd || port.plugs != plugs_ || port.orientation != orientation_ || port.lanes != lanes_) {
-      withdraw();
+      // The sink of the unplug notification may return the old scanout to its producer.
+      // Stop sound on the live clock and stop the stream before delivering it.
+      soundIs(kSm8750DpSoundNone);
       down();
+      withdraw();
       hotplug_.hpd(*this, false, false, 0);
       failed_ = false;
       on = true;

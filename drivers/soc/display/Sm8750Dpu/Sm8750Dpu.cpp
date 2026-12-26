@@ -792,7 +792,7 @@ IOReturn Sm8750Dpu::callPlatformFunction(const OSSymbol *name, bool wait, void *
     return kIOReturnSuccess;
   }
 #endif
-  if (flipFunction(name, p1, p2, &result)) return result;
+  if (flipFunction(name, p1, p2, p3, &result)) return result;
   if (vsyncFunction(name, p1, &result)) return result;
   if (name && name->isEqualTo(kSm8750DpuScanoutFunction))
     return scanoutRead(static_cast<Sm8750DpuScanoutRequest *>(p1));

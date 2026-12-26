@@ -26,7 +26,7 @@ inline void vlog(const char *fmt, va_list ap) { erhai_log::vlogf("Sm8750Dpu: ", 
 void flipRun(IOService *owner, const Survey &s, const SmmuSurvey &m, uint32_t smmuLevel);
 
 // Sm8750Dpu::callPlatformFunction: true when name is "Sm8750DpuFlip" (Sm8750DpuFlipClient.h), with *result set.
-bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result);
+bool flipFunction(const OSSymbol *name, void *request, void *handoff, void *lifetime, IOReturn *result);
 bool vsyncFunction(const OSSymbol *name, void *request, IOReturn *result);
 IOReturn scanoutRead(Sm8750DpuScanoutRequest *request);
 void panelBandwidth(uint32_t kbps);                         // Sm8750Dpu.cpp: of its mode

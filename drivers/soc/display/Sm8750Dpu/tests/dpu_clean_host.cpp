@@ -11,6 +11,8 @@ using Action = CleanEpoch::Action;
 
 int main()
 {
+  static_assert(bufferCacheMode(0xffffffff40000400ull) == kSurfaceWriteCombined);
+  static_assert(bufferCacheMode(0x30000400) != kSurfaceWriteCombined && !bufferCacheMode(0x400));
   constexpr unsigned mask = 7, wc = 3;
   std::array<unsigned, 3> attrs{wc, wc | 8, wc};
   const auto inspect = [&](unsigned count) {

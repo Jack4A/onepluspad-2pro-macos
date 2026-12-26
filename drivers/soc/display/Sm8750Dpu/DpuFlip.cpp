@@ -386,8 +386,10 @@ class KernelHw {
   }
   uint32_t surfaceCacheMode(void *cookie)
   {
-#if SM8750_DPU_IOSURFACE_CACHE_MODE
     const Cookie *c = static_cast<Cookie *>(cookie);
+    if (c->surface == c->memory && OSDynamicCast(IOBufferMemoryDescriptor, c->memory))
+      return flip::bufferCacheMode(c->memory->getFlags());
+#if SM8750_DPU_IOSURFACE_CACHE_MODE
     const auto *surface = c->surface->metaCast("IOSurface");
     return surface ? ioSurfaceCacheMode(reinterpret_cast<const IOSurface *>(surface)) : 0;
 #else
@@ -789,11 +791,11 @@ static IOLock *externalLock()
 }
 
 // No sink, or it is on its way in another mode: the caller keeps the frame for the next one.
-static void externalFlip(Sm8750DpuFlipRequest &r, bool producerComplete)
+static void externalFlip(Sm8750DpuFlipRequest &r, bool producerComplete, const Sm8750DpuFlipLifetime *lifetime)
 {
   IOLock *lock = __atomic_load_n(&gExternalLock, __ATOMIC_ACQUIRE);
   if (lock) IOLockLock(lock);
-  if (lock && gExternal.state == flip::State::ready) {
+  if (lock && gExternal.state == flip::State::ready && (!lifetime || lifetime->current())) {
     const bool before = gExternal.watching();
     gExternal.request(r, producerComplete);
     if (gExternal.watching() && !before) gWatch.kick();
@@ -872,7 +874,7 @@ IOReturn outputFunction(Sm8750DpuOutputRequest *r)
 }
 #endif
 
-bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *result)
+bool flipFunction(const OSSymbol *name, void *request, void *handoff, [[maybe_unused]] void *lifetime, IOReturn *result)
 {
   const OSSymbol *ours = __atomic_load_n(&gSymbol, __ATOMIC_ACQUIRE);
   if (!name || !ours || !name->isEqualTo(ours)) return false;
@@ -885,7 +887,8 @@ bool flipFunction(const OSSymbol *name, void *request, void *handoff, IOReturn *
   }
 #if SM8750_DPU_EXTERNAL
   if (r->output == kSm8750DpuExternal) {
-    externalFlip(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete);
+    externalFlip(*r, reinterpret_cast<uintptr_t>(handoff) == kSm8750DpuFlipProducerComplete,
+                 static_cast<const Sm8750DpuFlipLifetime *>(lifetime));
     return true;
   }
 #endif

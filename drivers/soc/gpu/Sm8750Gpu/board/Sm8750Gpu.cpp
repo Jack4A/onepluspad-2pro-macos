@@ -56,6 +56,7 @@ extern "C" uint64_t erhai_gpu_irq_diagnostic(unsigned);
 #include "Adreno830Device.h"
 #include "A830Recovery.h"
 #include "GpuFrame.h"
+#include "Sm8750GpuScale.h"
 #include "GpuUserClient.h"
 #include "Sm8750BandwidthVotes.h"
 #include <IOKit/IODeviceTreeSupport.h>
@@ -1405,6 +1406,11 @@ extern "C" int sm8750_gpu_frame_wait(GpuFrame *frame)
 IOReturn Sm8750Gpu::callPlatformFunction(const OSSymbol *functionName, bool waitForFunction, void *param1, void *param2, void *param3,
                                          void *param4)
 {
+  if (functionName && functionName->isEqualTo(kSm8750GpuScale)) {
+    GpuDevice *device = GpuPublished();
+    if (!device || !param1) return kIOReturnNotReady;
+    return device->scale(*static_cast<Sm8750GpuTarget *>(param1), static_cast<Sm8750GpuScale *>(param2));
+  }
   // The readers of the GPU's frames (GpuFrame.h). The display is linked before this kext, so it finds the service by class and calls here.
   if (functionName && functionName->isEqualTo(kGpuFrameFunction)) {
     return param1 ? sm8750_gpu_frame_wait(static_cast<GpuFrame *>(param1)) : kIOReturnBadArgument;

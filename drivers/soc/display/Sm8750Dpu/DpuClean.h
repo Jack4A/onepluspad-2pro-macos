@@ -6,6 +6,10 @@ namespace sm8750dpu::flip {
 
 constexpr uint32_t kSurfaceWriteCombined = 0x400;   // IOSurface's requested mode
 
+// XNU IOBufferMemoryDescriptor.cpp:305 stores the requested cache mode in IOMemoryDescriptor's
+// kIOMemoryBufferCacheMask (bits 30:28). Return the IOMapTypes.h spelling, still subject to the page check.
+constexpr uint32_t bufferCacheMode(uint64_t flags) { return uint32_t(flags >> 28 & 7) << 8; }
+
 enum class CleanReason : unsigned {
   eligible,
   forced,

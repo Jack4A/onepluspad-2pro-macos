@@ -2401,8 +2401,8 @@ static void testExternal()
   checkSizes(3840, 2160, {4800, 4320, 3840, 3072, 2400});
   checkSizes(2560, 1600, {3200, 2880, 2560, 2048, 1600});
   CHECK(!recommendations(d.modes[0].timing, [](const uint32_t *, unsigned) { return false; }));
-  CHECK(settled(true, kSm8750DpuFlipShown) && settled(true, kSm8750DpuFlipPaused) && settled(false, kSm8750DpuFlipLatch));
-  CHECK(!settled(true, kSm8750DpuFlipLatch) && !settled(true, kSm8750DpuFlipSize));
+  CHECK(settled(kSm8750DpuFlipShown) && settled(kSm8750DpuFlipPaused));
+  CHECK(!settled(kSm8750DpuFlipOff) && !settled(kSm8750DpuFlipLatch) && !settled(kSm8750DpuFlipSize));
   char id[37], other[37];
   uuid(d, id);
   CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
@@ -2423,6 +2423,107 @@ static void testExternal()
   CHECK(again.kind == Job::kFull && again.refresh && again.base == &pipe && again.content == first.content && again.serial > first.serial);
 }
 
+// A draw can miss the next scan or fail after it has already cleared its destination.
+// Simulate a producer that writes the instant its replacing swap completes.
+static void testExternalScanout()
+{
+  using namespace gopexternal;
+  for (const auto &raster : {Raster{5120, 2880}, Raster{3840, 2160}, Raster{1366, 768}, Raster{5120, 3600}}) {
+    Sm8750DpuFlipRequest r{};
+    int image;
+    raster.describe(r, &image);
+    CHECK(Sm8750GpuScale::fits(raster.width, raster.height) && r.surface == &image && r.memory == &image);
+    CHECK(r.format == kFormatBGRA && !r.offset && !r.sourceX && !r.sourceY);
+    CHECK(r.width == raster.width && r.height == raster.height && r.sourceWidth == r.width && r.sourceHeight == r.height);
+    CHECK(r.rowBytes % 64 == 0 && r.rowBytes >= r.width * 4 && r.flagsRowBytes && r.flagsBytes);
+    CHECK(r.flagsBytes + r.rowBytes * surfaceAlign(r.height, 16) + 5 * 4096 <= kSm8750DpuExternalSlotBytes);
+  }
+  CHECK(!Sm8750GpuScale::fits(6400, 3600) && !Sm8750GpuScale::fits(5120, 4320));
+  Scanout targets;
+  int direct = 11, images[4]{};
+  int *visible = &direct;
+  unsigned draws = 0, flips = 0, allocations = 0, releases = 0;
+  int next = 0;
+  bool latch = true;
+  const auto show = [&](bool scale, bool covered, bool cursor = false) {
+    return targets.present(scale, covered, cursor,
+      [&](Sm8750GpuTarget &t) {
+        ++draws;
+        if (!t.owner) {
+          int *image = &images[allocations++];
+          t = {image, image};
+        }
+        CHECK(t.memory != visible);
+        *static_cast<int *>(t.memory) = next;
+        return next != 0;
+      },
+      [&](void *buffer) {
+        ++flips;
+        CHECK((buffer != nullptr) == scale);
+        if (!latch) return false;
+        if (!cursor) visible = scale ? static_cast<int *>(buffer) : &direct;
+        return true;
+      },
+      [&](Sm8750GpuTarget &t) {
+        if (t.owner) ++releases;
+        t = {};
+      });
+  };
+  InFlight<int, 4> pending;
+  decltype(pending)::Entry entry;
+  pending.push({&direct, 1, 7, 0});
+  CHECK(!show(true, false) && !draws && !flips && *visible == 11);
+  const bool failed = !show(true, true);
+  CHECK(failed && draws == 1 && !flips);
+  if (retire(pending, 7, &entry, true, !failed)) *entry.swap = 0;
+  CHECK(!pending.empty() && *visible == 11);
+  next = 22;
+  CHECK(show(true, true) && *visible == 22 && allocations == 1);
+  CHECK(!retire(pending, 6, &entry, true, true));
+  CHECK(retire(pending, 8, &entry, true, true) && entry.swap == &direct);
+  direct = 0;
+  CHECK(show(false, true, true) && *visible == 22 && !releases);
+  next = 33;
+  CHECK(show(true, true) && *visible == 33 && allocations == 2);
+  next = 0;
+  CHECK(!show(true, true) && *visible == 33 && flips == 3 && allocations == 2);
+  CHECK(targets.front.memory == visible && targets.back.memory != visible);
+  next = 44;
+  latch = false;
+  CHECK(!show(true, true) && *visible == 33 && !targets.back.owner && releases == 1);
+  visible = &images[0];   // a late latch still owns this image
+  CHECK(*visible == 44);
+  latch = true;
+  next = 55;
+  CHECK(show(true, true) && *visible == 55 && allocations == 3 && images[0] == 44);
+  direct = 66;
+  CHECK(show(false, false) && *visible == 66 && !targets.front.owner && !targets.back.owner && releases == allocations);
+  Pipeline pipe;
+  SwapLayers swap;
+  LayerChange change;
+  swap.mask = 1;
+  swap.surface[0] = &direct;
+  pipe.swapJob(swap, true, &change);
+  swap.surface[0] = nullptr;
+  const auto off = pipe.swapJob(swap, true, &change);
+  pipe.pending = true;
+  pending.push({&direct, 2, off.serial, 0});
+  CHECK(!retire(pending, off.serial, &entry, true, settled(kSm8750DpuFlipLatch)));
+  Job retry;
+  CHECK(!pipe.currentJob(&retry) && pipe.currentJob(&retry, true));
+  CHECK(!retry.base && retry.kind == Job::kFull && retry.refresh && retry.serial > off.serial);
+  CHECK(retire(pending, retry.serial, &entry, true, settled(kSm8750DpuFlipShown)));
+  // A queued swap drained on unplug and an older in-flight swap can reach the
+  // DPU lock after a different sink of the same size has already started.
+  uint64_t retired = 0;
+  const Sm8750DpuFlipLifetime old{&retired, 8}, drained{&retired, 9}, fresh{&retired, 10};
+  CHECK(old.current() && drained.current());
+  __atomic_store_n(&retired, 9, __ATOMIC_RELEASE);
+  CHECK(!old.current() && !drained.current() && fresh.current());
+  pending.push({&direct, 3, 9, 0});
+  CHECK(!retire(pending, 8, &entry, false, false) && retire(pending, 9, &entry, false, false));
+}
+
 int main()
 {
     testPresentationContent();
@@ -2434,6 +2535,7 @@ int main()
     testColorLog();
     testFrameInfo();
     testExternal();
+    testExternalScanout();
   testGeometry();
   testParallelRows();
   testPixels();
