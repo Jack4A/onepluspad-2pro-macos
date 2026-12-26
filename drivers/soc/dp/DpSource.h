@@ -164,8 +164,8 @@ class DpSource {
   {
     const auto &h = t.horizontal, &v = t.vertical;
     const uint32_t pixelKhz = t.pixelHz / 1000;
-    const DpFraction clock = dpPixelFraction(pixelKhz, vcoDivKhz_);
-    if (!pixelClockOn(clock)) return fail("pixel clock");
+    // INTF0 supplies two pixels per clock. The sink's MSA and transfer unit still use the full pixel rate.
+    if (!pixelClockOn(dpPixelFraction(pixelKhz / 2, vcoDivKhz_))) return fail("pixel clock");
     wr(DpBlock::Dp, kLink + kLinkLaneMap, 0xe4);
     wr(DpBlock::Dp, kLink + kLinkMainlinkCtrl, rd(DpBlock::Dp, kLink + kLinkMainlinkCtrl) | kMainlinkPeripheralFlush);
     wr(DpBlock::Dp, kLink + kLinkMisc, (rd(DpBlock::Dp, kLink + kLinkMisc) & ~kMiscDepth) | kMisc8BitSynchronous);
@@ -174,8 +174,8 @@ class DpSource {
     wr(DpBlock::Dp, kLink + kLinkSync, (v.positiveSync ? 0 : 1u << 31) | uint32_t(v.syncWidth) << 16 |
                                            (h.positiveSync ? 0 : 1u << 15) | h.syncWidth);
     wr(DpBlock::Dp, kLink + kLinkActiveHorVer, uint32_t(v.active) << 16 | h.active);
-    wr(DpBlock::Dp, kP0 + kP0IntfConfig, rd(DpBlock::Dp, kP0 + kP0IntfConfig) & ~kP0WideBus);
-    const DpMvidNvid ratio = dpMvidNvid(clock, link.rateKhz);
+    wr(DpBlock::Dp, kP0 + kP0IntfConfig, rd(DpBlock::Dp, kP0 + kP0IntfConfig) | kP0WideBus);
+    const DpMvidNvid ratio = dpMvidNvid(dpPixelFraction(pixelKhz, vcoDivKhz_), link.rateKhz);
     wr(DpBlock::Dp, kLink + kLinkMvid, ratio.m);
     wr(DpBlock::Dp, kLink + kLinkNvid, ratio.n);
     wr(DpBlock::Dp, kP0 + kP0DscDto, 0);

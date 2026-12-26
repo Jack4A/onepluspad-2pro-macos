@@ -95,9 +95,9 @@ class DpHotplug {
 
   size_t pick(const DpExternalModes &modes) const
   {
-    size_t mode = modes.count - 1;
-    while (mode && dpuTiming(modes.modes[mode]) != chosen_) --mode;
-    return mode;
+    for (size_t i = 0; i < modes.count; ++i)
+      if (dpuTiming(modes.modes[i]) == chosen_) return i;
+    return modes.preferred;
   }
 
   template <typename Io>

@@ -215,8 +215,14 @@ class DpOutput {
       d.audio = e.audio;
       d.widthMm = e.widthMm;
       d.heightMm = e.heightMm;
-      for (size_t i = 0; i < m.count; ++i) add(m.modes[i], m.timingId(i));
-      d.current = uint32_t(hotplug_.mode());
+      // NativeGopDisplay takes the native size from the first entry. Keep the EDID-order IDs and actual scanout.
+      auto publish = [&](size_t i) {
+        if (i == hotplug_.mode()) d.current = d.count;
+        add(m.modes[i], m.timingId(i));
+      };
+      if (m.count) publish(m.preferred);
+      for (size_t i = 0; i < m.count; ++i)
+        if (i != m.preferred) publish(i);
     }
     shown_.current = d.current;
     const bool known = announced_ && d == shown_;
