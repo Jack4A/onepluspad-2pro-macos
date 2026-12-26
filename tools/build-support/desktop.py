@@ -50,7 +50,12 @@ RELOCATED = (
 )
 RELOCATED_LIST = 'opt/erhai/share/relocated'
 # Utilities for one driver's hardware: a board that does not link the driver goes without them.
+EXTERNAL_HIDPI = ('usr/local/libexec/erhai-external-hidpi', 'usr/local/libexec/erhai-external-refresh',
+                  'Library/LaunchDaemons/org.erhai.external-hidpi.plist', 'Library/LaunchAgents/org.erhai.external-refresh.plist')
 DRIVER_UTILITIES = {
+    'Sm8750Dp': EXTERNAL_HIDPI,
+    'NativeGopDisplay': EXTERNAL_HIDPI,
+    'Sm8750Gpu': EXTERNAL_HIDPI,
     'Sm8750Camera': ('Applications/ErhaiCamera.app/', 'usr/local/bin/erhai-camera',
                      'usr/local/libexec/ErhaiCameraExtension.systemextension/', 'Library/LaunchDaemons/org.erhai.camera.extension.plist'),
     'Sm8750Torch': ('usr/local/bin/erhai-torch',),

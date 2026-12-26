@@ -20,6 +20,7 @@ BINARIES = ('usr/local/bin/gop-shot', 'usr/local/bin/erhai-torch', 'usr/local/bi
             'Applications/ErhaiStatus.app/Contents/MacOS/ErhaiStatus', 'Applications/ErhaiPen.app/Contents/MacOS/ErhaiPen',
             'usr/local/bin/erhai-bench', 'usr/local/bin/boot-switch', 'usr/local/libexec/sm8750-usb-shell',
             'usr/local/libexec/erhai-osk', 'Library/Input Methods/ErhaiTouchKeyboard.app/Contents/MacOS/ErhaiTouchKeyboard',
+            'usr/local/libexec/erhai-external-hidpi', 'usr/local/libexec/erhai-external-refresh',
             'usr/local/libexec/erhai-panel-rate', 'usr/local/libexec/erhai-cover', 'usr/local/libexec/erhai-thermald',
             'usr/local/libexec/ErhaiCameraExtension.systemextension/Contents/MacOS/ErhaiCameraExtension',
             'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/MacOS/Sm8750VideoService')
@@ -41,6 +42,8 @@ REQUIRED_RELEASE = (*BINARIES, 'Applications/ErhaiCamera.app/Contents/Info.plist
                     'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/Info.plist',
                     'System/Library/Video/Plug-Ins/Sm8750VideoService.bundle/Contents/_CodeSignature/CodeResources',
                     'Library/LaunchDaemons/org.erhai.sm8750-usb-shell.plist',
+                    'Library/LaunchDaemons/org.erhai.external-hidpi.plist',
+                    'Library/LaunchAgents/org.erhai.external-refresh.plist',
                     'Library/LaunchDaemons/org.erhai.thermald.plist',
                     'Library/LaunchDaemons/org.erhai.camera.extension.plist',
                     'Library/LaunchAgents/org.erhai.osk.plist', 'Library/LaunchAgents/org.erhai.panel-rate.plist',
@@ -105,6 +108,7 @@ def version():
         PROJECT / 'boot/guard/boot_guard.h',
         PROJECT / 'tools/boot-switch/boot-switch.c',
         PROJECT / 'tools/boot-switch/build.py',
+        PROJECT / 'userland/external-hidpi',
         *(PROJECT / 'userland' / name for name in ('gop-shot', 'torch', 'stylus', 'bench', 'camera', 'camera-extension', 'usb-shell', 'osk', 'panel-rate', 'cover', 'thermald', 'bt-probe', 'abi-probe', 'video-service')),
         PROJECT / 'drivers/soc/frametrace/FrameTrace.h',
         PROJECT / 'drivers/common/include/Sm8750BoardServices.h',
@@ -130,6 +134,8 @@ def _container_compile():
         ('erhai-torch', 'torch', ('erhai-torch.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-pen', 'stylus', ('erhai-pen.c',), ('CoreFoundation', 'IOKit')),
         ('erhai-bench', 'bench', ('erhai-bench.c',), ('CoreFoundation', 'CoreGraphics', 'IOKit')),
+        ('erhai-external-hidpi', 'external-hidpi', ('autodetect.m',), ('Foundation', 'IOKit')),
+        ('erhai-external-refresh', 'external-hidpi', ('refresh.m',), ('CoreGraphics', 'Foundation', 'IOKit')),
         ('erhai-panel-rate', 'panel-rate', ('erhai-panel-rate.c',), ('CoreFoundation', 'CoreGraphics', 'ColorSync', 'IOKit')),
         ('erhai-cover', 'cover', ('erhai-cover.m',), ('CoreBluetooth', 'CoreFoundation', 'Foundation', 'IOKit')),
     ]:
@@ -150,6 +156,11 @@ def _container_compile():
                         *(['--entitlements-xml-file', entitlements] if entitlements.exists() else []), binary], check=True)
     agents = root / 'Library/LaunchAgents'
     agents.mkdir(parents=True, exist_ok=True)
+    for domain, job in (('LaunchDaemons', 'external-hidpi'), ('LaunchAgents', 'external-refresh')):
+        plist = PROJECT / 'userland/external-hidpi' / f'org.erhai.{job}.plist'
+        directory = root / 'Library' / domain
+        directory.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(plist, directory / plist.name)
     shutil.copyfile(PROJECT / 'userland/panel-rate/org.erhai.panel-rate.plist', agents / 'org.erhai.panel-rate.plist')
     shutil.copyfile(PROJECT / 'userland/cover/org.erhai.cover.plist', agents / 'org.erhai.cover.plist')
     subprocess.run([sys.executable, PROJECT / 'userland/camera/build.py', work], check=True,
@@ -207,6 +218,9 @@ def artifacts(output, inputs, build, development=False):
     pin = erhaistatus_pin()
     build['stage_file'](pin, inputs, work / pin['filename'])
     build['graphics_compile'](output, inputs, 'utilities.py', build['container_image'](inputs, output))
+    missing = [rel for rel in needed if not (root / rel).is_file()]
+    if missing:
+        raise FileNotFoundError('Missing compiled utility files: ' + ', '.join(missing))
     tar_tmp = work / 'install.tar.tmp'
     with tarfile.open(tar_tmp, 'w') as tar:
         for path, mode in install_entries(root):

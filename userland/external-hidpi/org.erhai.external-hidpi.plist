@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>org.erhai.external-hidpi</string>
+    <key>ProgramArguments</key>
+    <array><string>/usr/local/libexec/erhai-external-hidpi</string></array>
+    <key>UserName</key><string>root</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ProcessType</key><string>Background</string>
+    <key>ThrottleInterval</key><integer>10</integer>
+</dict>
+</plist>
