@@ -24,13 +24,13 @@ struct DpExternalTiming {
 struct DpExternalModes {
   static constexpr size_t kMaxModes = 16;
   static constexpr uint32_t kFirstTimingId = 1000;
-  size_t count = 0;
+  size_t count = 0, preferred = 0;
   DpExternalTiming modes[kMaxModes]{};
 
   constexpr uint32_t timingId(size_t index) const { return index < count ? kFirstTimingId + uint32_t(index) : 0; }
 };
 
-constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.c DP_MAX_PIXEL_CLK_KHZ, one pixel a clock
+constexpr uint32_t kDpMaxPixelKhz = 675000;   // dp_display.h DP_MAX_PIXEL_CLK_KHZ, two pixels per INTF clock
 
 constexpr Sm8750DpuTiming dpuTiming(const DpExternalTiming &t)
 {
@@ -39,7 +39,18 @@ constexpr Sm8750DpuTiming dpuTiming(const DpExternalTiming &t)
           t.pixelHz / 1000, !h.positiveSync, !v.positiveSync};
 }
 
-// Keep detailed timings (including the base preferred timing) before VICs, in EDID
+// Desktop policy: prefer at least 50 Hz, then area and refresh. Keep the first descriptor on an exact tie.
+constexpr bool dpPreferTiming(const DpExternalTiming &a, bool aPreferred, const DpExternalTiming &b, bool bPreferred)
+{
+  auto smooth = [](const DpExternalTiming &t) { return t.refresh16_16 >= (50u << 16); };
+  auto area = [](const DpExternalTiming &t) { return uint32_t(t.horizontal.active) * t.vertical.active; };
+  if (smooth(a) != smooth(b)) return smooth(a);
+  if (area(a) != area(b)) return area(a) > area(b);
+  if (a.refresh16_16 != b.refresh16_16) return a.refresh16_16 > b.refresh16_16;
+  return aPreferred && !bPreferred;
+}
+
+// Keep detailed timings before VICs, in EDID
 // order within each group. Identical rasters, clocks and syncs share an ID.
 inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, DpPixelFormat format)
 {
@@ -47,12 +58,13 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
   if (format != DpPixelFormat::Rgb8 || !validDpLink(link) || link.rateKhz > kSm8750DpMaxRateKhz ||
       edid.modeCount > EdidInfo::kMaxModes || edid.tile.multiTile()) return table;
 
+  bool marked = false;
   for (unsigned source = 0; source < 2; ++source) {
     for (size_t i = 0; i < edid.modeCount; ++i) {
       const EdidMode &mode = edid.modes[i];
       const DpTiming &t = mode.timing;
       if (unsigned(mode.vic != 0) != source || !mode.rgb) continue;
-      if (!dpStreamFits(t, link) || t.pixelKhz > kDpMaxPixelKhz) continue;
+      if (!dpStreamFits(t, link) || t.pixelKhz / 2 > kDpMaxPixelKhz) continue;
 
       const uint16_t hTotal = uint16_t(t.hActive + t.hBlank), vTotal = uint16_t(t.vActive + t.vBlank);
       const uint32_t pixelHz = t.pixelKhz * 1000;
@@ -67,9 +79,18 @@ inline DpExternalModes buildDpExternalModes(const EdidInfo &edid, DpLink link, D
       if (!sm8750DpuMixers(dpuTiming(timing))) continue;
       size_t index = 0;
       while (index < table.count && table.modes[index] != timing) ++index;
-      if (index != table.count) continue;
-      table.modes[table.count++] = timing;
-      if (table.count == DpExternalModes::kMaxModes) return table;
+      // A better descriptor may repeat an earlier timing or arrive after the table filled.
+      const bool prefer = !table.count || dpPreferTiming(timing, mode.preferred, table.modes[table.preferred], marked);
+      if (index == table.count) {
+        if (table.count < DpExternalModes::kMaxModes) ++table.count;
+        else if (prefer) --index;
+        else continue;
+        table.modes[index] = timing;
+      }
+      if (prefer) {
+        table.preferred = index;
+        marked = mode.preferred;
+      }
     }
   }
   return table;

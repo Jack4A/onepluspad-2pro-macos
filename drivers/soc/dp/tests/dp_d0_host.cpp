@@ -343,6 +343,15 @@ static Block displayIdTimingBlock(bool type7)
 static void testDisplayId()
 {
   EdidInfo info;
+  for (uint8_t rev : {3, 4}) {
+    for (uint8_t features : {0, 2}) {
+      auto b = baseBlock(k1080p60);
+      b[19] = rev;
+      b[24] = features;
+      seal(b.data());
+      CHECK(parseEdid(b.data(), b.size(), info) == Edid::Ok && info.modes[0].preferred == (rev == 4 || features != 0));
+    }
+  }
   const auto base = baseBlock(k1080p60, 1);
   constexpr DpLink link{kDpHbr2Khz, 4};
   auto parse = [&](const Block &displayId) {
@@ -357,11 +366,20 @@ static void testDisplayId()
     const auto modes = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
     CHECK(modes.count == 2 && modes.modes[1].pixelHz == (type7 ? 497750000u : 241500000u));
 
+    CHECK(!info.modes[1].preferred && modes.preferred == 1);
     auto special = block;
     special[11] = 0x80; // Type I preferred, Type VII rev 2 YCbCr 4:2:0
     sealDisplayId(special);
     CHECK(parse(special) == Edid::Ok && info.modes[1].rgb == !type7);
-    CHECK(buildDpExternalModes(info, link, DpPixelFormat::Rgb8).count == (type7 ? 1u : 2u));
+    const auto marked = buildDpExternalModes(info, link, DpPixelFormat::Rgb8);
+    CHECK(marked.count == (type7 ? 1u : 2u) && marked.preferred == (type7 ? 0u : 1u));
+    if (type7) {
+      special[6] = 0x11; // revision 1, same stride
+      sealDisplayId(special);
+      CHECK(parse(special) == Edid::Ok && info.modes[1].rgb && info.modes[1].preferred);
+      CHECK(buildDpExternalModes(info, link, DpPixelFormat::Rgb8).preferred == 1);
+      special[6] = block[6];
+    }
     special[11] = 0x10; // interlaced
     sealDisplayId(special);
     CHECK(parse(special) == Edid::Ok && info.modes[1].timing.interlaced);
@@ -871,7 +889,9 @@ static void testExternalModes()
   ++t.pixelKhz;
   CHECK(buildDpExternalModes(edid, wide, rgb8).count == 1);
   t = {1045229, 3840, 80, 8, 32, 2160, 62, 48, 8, true, false}; // 3840x2160 at 120 Hz, CVT-RB2
-  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) && !buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).count);   // past the pixel clock
+  const auto fast = buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8);
+  CHECK(edidModeFits(t, {kDpHbr3Khz, 4}) && fast.count == 1 && fast.modes[0].pixelHz == 1045229000);
+  CHECK(!buildDpExternalModes(edid, wide, rgb8).count);   // four HBR2 lanes cannot carry the full stream
   t = {497750, 2560, 160, 48, 32, 1440, 85, 3, 5, true, false};   // 1440p120: one mixer
   CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 2}, rgb8).count == 1);
   t = {580000, 5120, 160, 48, 32, 1440, 41, 3, 5, true, false};
@@ -914,7 +934,7 @@ static void testExternalModes()
   edid.modeCount = EdidInfo::kMaxModes;
   for (size_t i = 0; i < edid.modeCount; ++i) {
     edid.modes[i].timing = k1080p60;
-    edid.modes[i].timing.pixelKhz += uint32_t(i / 2);
+    edid.modes[i].timing.pixelKhz -= uint32_t(i / 2);
     edid.modes[i].timing.vSyncPositive = (i & 1) != 0;
   }
   const auto capped = buildDpExternalModes(edid, wide, rgb8);
@@ -923,8 +943,54 @@ static void testExternalModes()
     CHECK(capped.modes[i].pixelHz == edid.modes[i].timing.pixelKhz * 1000);
     CHECK(capped.modes[i].vertical.positiveSync == edid.modes[i].timing.vSyncPositive);
   }
+  auto &late = edid.modes[edid.modeCount - 1];
+  late = edid.modes[1];
+  late.preferred = true;
+  const auto repeated = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(repeated.preferred == 1 && repeated.count == capped.count && repeated.modes[15] == capped.modes[15]);
+  late.timing = k1440p60;
+  const auto replaced = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(replaced.preferred == capped.count - 1 && replaced.modes[replaced.preferred].horizontal.active == 2560);
+  edid.modes[edid.modeCount - 2].timing = k1440p60;
+  late = {k4k60Cta};
+  const auto best = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(best.count == capped.count && best.preferred == 15 && best.modes[15].pixelHz == 594000000);
   ++edid.modeCount;
   CHECK(!buildDpExternalModes(edid, wide, rgb8).count);
+
+  edid = {};
+  edid.modeCount = 2;
+  // A preferred, larger desktop at 30 Hz loses to a smooth one even when both fit.
+  edid.modes[0] = {{483665, 5120, 360, 24, 96, 2880, 62, 48, 8}, 0, true, true};
+  edid.modes[1] = {k4k60Cta};
+  const auto slow = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(slow.count == 2 && slow.preferred == 1);
+  edid.modes[0].timing.pixelKhz = 967330;
+  CHECK(buildDpExternalModes(edid, {kDpHbr3Khz, 4}, rgb8).preferred == 0);
+  const auto reduced = buildDpExternalModes(edid, wide, rgb8);
+  CHECK(reduced.count == 1 && reduced.modes[0].pixelHz == 594000000);
+
+  // A 3000 x 1600 total raster at 50 Hz, then one kHz below it.
+  edid.modes[0] = {{240000, 2720, 280, 88, 44, 1530, 70, 4, 5}};
+  edid.modes[1] = {k1440p120, 0, true, true};
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 0);
+  --edid.modes[0].timing.pixelKhz;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 1);
+  edid.modes[1].timing.pixelKhz /= 3; // both below 50 Hz: area wins again
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 0);
+
+  // No rounding to whole Hz. Use the EDID preference only when area and refresh tie.
+  edid.modes[0] = {k4k60Rb, 0, true, true};
+  edid.modes[1] = {k4k60Cta};
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 1);
+  edid.modes[1].timing.pixelKhz -= 100;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 0);
+  edid.modes[0] = {k1080p60};
+  edid.modes[1] = {k1080p60};
+  edid.modes[1].timing.vSyncPositive = false;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 0);
+  edid.modes[1].preferred = true;
+  CHECK(buildDpExternalModes(edid, wide, rgb8).preferred == 1);
 }
 
 struct HotplugSink : Sink {

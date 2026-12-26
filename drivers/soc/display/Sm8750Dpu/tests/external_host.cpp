@@ -95,7 +95,7 @@ struct Display : DpuModel {
   void scan()
   {
     const uint32_t across = now(kI + kIntfActHctl), htotal = now(kI + kIntfHsyncCtl) >> 16;
-    const uint32_t width = (across >> 16) - (across & 0xffffu) + 1,
+    const uint32_t width = ((across >> 16) - (across & 0xffffu) + 1) * (1 + (now(kI + kIntfConfig2) & 1)),
                    height = (now(kI + kIntfActVEnd) - now(kI + kIntfActVStart) + 1) / htotal;
     if (now(kC + kCtlIntfActive) != 1 || now(kC + kCtlTop) != 0xf0000000u) wrong("CTL1 does not drive INTF0 in video mode");
     std::vector<unsigned> mixers;
@@ -264,6 +264,7 @@ struct Pair {
   }
 };
 
+constexpr Sm8750DpuTiming k2880p60{5120, 24, 96, 240, 2880, 48, 8, 6, 967330, false, true};
 constexpr Sm8750DpuTiming k1440p60{2560, 48, 32, 80, 1440, 3, 5, 33, 241500, false, true};      // CVT-RB
 constexpr Sm8750DpuTiming k2160p60{3840, 48, 32, 80, 2160, 3, 5, 54, 533250, false, true};      // CVT-RB
 constexpr Sm8750DpuTiming k1440p144{2560, 8, 32, 40, 1440, 89, 8, 6, 586586, false, true};      // CVT-RB2
@@ -290,16 +291,20 @@ static void testMode(const Sm8750DpuTiming &t, unsigned mixers)
   FakeSurface a(0x910000000ull, uint64_t(stride) * t.height), b(0x918000000ull, uint64_t(stride) * t.height), arrow(0x920000000ull, 64 * 256);
   Sm8750DpuFlipRequest q = outReq(&a, t, stride);
   CHECK(p.out.request(q) == kSm8750DpuFlipOff);   // no output yet
+  p.dpu.regs[Display::kI + kIntfConfig] = 1u << 31;   // stale programmable fetch
   CHECK(p.out.start(t, kExternalMixer) && p.out.layout.mixers == mixers);
   CHECK(p.black() && p.dpu.frames1 && p.empty());
   CHECK(!p.out.start(t, kExternalMixer));
-  // INTF0's timing is the sink's.
+  // INTF0 counts pairs after moving both front porches behind sync. The mixers still see the full raster.
   const auto intf = [&](uint32_t off) { return p.dpu.now(Display::kI + off); };
-  CHECK(intf(kIntfHsyncCtl) == (t.htotal() << 16 | t.hsync) && intf(kIntfVsyncPeriod) == t.vtotal() * t.htotal());
-  CHECK(intf(kIntfVsyncWidth) == t.vsync * t.htotal() && intf(kIntfPolarity) == (t.vsyncLow ? 2u : 0u));
-  CHECK((intf(kIntfActHctl) & 0xffffu) == t.hsync + t.hbp && intf(kIntfActVStart) == (t.vsync + t.vbp) * t.htotal() + t.hsync + t.hbp);
-  const uint32_t early = t.vsync + t.vbp < 24 ? 24 - t.vsync - t.vbp : 0;   // lines of the front porch, 24 before the picture in all
-  CHECK((intf(kIntfConfig) >> 31) == (early != 0) && (!early || intf(kIntfProgFetch) == (t.vtotal() - early) * t.htotal() + 1));
+  const uint32_t line = t.htotal() / 2, left = line - t.width / 2;
+  CHECK(intf(kIntfConfig2) == 0x11 && !(intf(kIntfConfig) >> 31));
+  CHECK(intf(kIntfHsyncCtl) == (line << 16 | (t.hsync / 2)));
+  CHECK(intf(kIntfVsyncPeriod) == t.vtotal() * line && intf(kIntfVsyncWidth) == t.vsync * line);
+  CHECK(intf(kIntfPolarity) == (t.vsyncLow ? 2u : 0u));
+  CHECK(intf(kIntfActHctl) == ((line - 1) << 16 | left) && intf(kIntfDataHctl) == intf(kIntfActHctl));
+  CHECK(intf(kIntfActVStart) == (t.vtotal() - t.height) * line + left);
+  CHECK(intf(kIntfDispVEnd) == t.vtotal() * line - 1);
 
   CHECK(p.out.request(q) == kSm8750DpuFlipShown && q.latched && q.latchSeq);
   CHECK(p.shows(a, stride));
@@ -335,7 +340,7 @@ static void testMode(const Sm8750DpuTiming &t, unsigned mixers)
   const auto compressed = [&] {
     q = outReq(&tiles, t, (stride + 255) & ~255u);
     q.flagsBytes = 0x40000;
-    q.flagsRowBytes = 256;
+    q.flagsRowBytes = ((t.width + 15) / 16 + 63) & ~63u;
     CHECK(p.out.request(q) == kSm8750DpuFlipShown);
     p.run(2);
     CHECK((p.dpu.shown[{0, 0}] == tiles.pages[0x40]));
@@ -363,6 +368,7 @@ static void testMode(const Sm8750DpuTiming &t, unsigned mixers)
   const Sm8750DpuTiming &next = mixers == 2 ? k1080p60 : k2160p60;
   FakeSurface d(0x938000000ull, uint64_t(next.width) * 4 * next.height);
   CHECK(p.out.start(next, kExternalMixer) && p.black());
+  CHECK(intf(kIntfConfig2) == 0x11);
   q = outReq(&d, next);
   CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.shows(d, next.width * 4));
   CHECK(p.out.stop() && p.empty());
@@ -475,6 +481,8 @@ int main()
 {
   testMode(k1440p60, 1);
   testMode(k2160p60, 2);
+  testMode(k2880p60, 2);
+  testMode({3840, 49, 32, 79, 2160, 3, 5, 54, 533250, false, true}, 2);   // add the odd porches before halving
   testMode(k1440p144, 2);
   testTrouble();
   testVsync();

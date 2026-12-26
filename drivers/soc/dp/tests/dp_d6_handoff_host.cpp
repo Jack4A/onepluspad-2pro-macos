@@ -21,7 +21,8 @@ void testPlug()
   CHECK(uint64_t(r.link(kLinkMvid)) * kDpHbr3Khz == uint64_t(533250) * r.link(kLinkNvid));
   CHECK(r.link(kLinkTu) == 0x1f && r.link(kLinkValidBoundary) == 0xc0020 && r.link(kLinkValidBoundary2) == 0x23003f);
   CHECK(r.link(kLinkMisc) == 0x21 && r.link(kLinkLaneMap) == 0xe4 && r.link(kLinkMainlinkCtrl) == 0x3800001);
-  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgM) == 79 && r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgN) == (~121u & 0xffff));
+  CHECK(r.m.reg(DpBlock::Dp, kP0 + kP0IntfConfig) & 0x10);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgM) == 79 && r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgN) == (~321u & 0xffff));
   CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgCfg) == 0x2200);
   // Two lanes the plain way round: the pair away from USB.
   CHECK(r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyPdCtl) == 0x75 && r.m.reg(DpBlock::Qmp, kQmpDpPhy + kDpPhyMode) == 0x5c);
@@ -39,6 +40,98 @@ void testPlug()
   r.m.off();
   const unsigned quiet = r.m.transfers;
   CHECK(r.run().empty() && r.m.transfers == quiet);
+}
+
+void testWide()
+{
+  // DisplayID Type I 5120x2880 at 60 Hz, 967.33 MHz. The base block prefers 4K60.
+  Block block{0x70, 0x12, 23, 3, 0, 3, 1, 20, 0xdc, 0x79, 1, 0x84, 0xff, 19, 103, 1, 23, 128, 95, 0,
+              63, 11, 61, 0, 47, 0, 7, 0};
+  checksum(block, 1, 28);
+  Rig r;
+  r.m.edid = makeEdid(kUhd60Rb, {block});
+  r.port(true);
+  CHECK(r.run() == kUp && r.m.shown.count == 1);
+  r.port(true, false, 3);
+  r.m.goodRate = kDpHbr2Khz;
+  r.run();
+  CHECK(r.out.link().rateKhz == kDpHbr2Khz && r.m.shown.count == 1);
+  const auto uhd = r.m.shown.modes[0].timing;
+  CHECK(uhd.width == 3840 && r.m.scanned == uhd);
+  r.m.goodRate = kDpHbr3Khz;
+  r.port(false);
+  r.run();
+  r.port(true, false, 3);
+  CHECK((r.run() == Log{"hold", "power", "start 5120", "plugged"}));
+  const auto wide = r.m.shown.modes[0].timing;
+  CHECK(wide.width == 5120 && wide.height == 2880 && wide.pixelKhz == 967330);
+  CHECK(r.m.shown.count == 2 && !r.m.shown.current && r.m.shown.modes[0].id == 1001);
+  const auto bus = [&] { return r.m.reg(DpBlock::Dp, kP0 + kP0IntfConfig) & 0x10; };
+  CHECK(r.m.scanned == wide && bus());
+  CHECK(r.link(kLinkTotalHorVer) == (2942u << 16 | 5480) && r.link(kLinkActiveHorVer) == (2880u << 16 | 5120));
+  CHECK(r.link(kLinkStart) == (14u << 16 | 336) && r.link(kLinkTu) == 0x2f && r.link(kLinkValidBoundary) == 0xa002b);
+  CHECK(r.link(kLinkMvid) == 127555 && r.link(kLinkNvid) == 106809);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgM) == 10100);
+  CHECK(r.m.reg(DpBlock::DispCc, kCcDpPixel0Rcg + kRcgN) == (~18091u & 0xffff));
+  CHECK(r.m.shown.modes[1].timing == uhd && r.m.shown.modes[1].id == 1000);
+  r.d.mode = uhd;
+  CHECK((r.run() == Log{"stop", "start 3840", "plugged"}) && r.m.scanned == uhd && r.m.shown.current == 1);
+  CHECK(r.run().empty());
+  r.d.mode = wide;
+  r.run();
+  CHECK(r.m.scanned == wide && !r.m.shown.current);
+  r.awake = false;
+  r.run();
+  r.m.goodRate = kDpHbr2Khz;
+  r.awake = true;
+  r.run();
+  CHECK(r.m.scanned == uhd && bus() && r.m.shown.count == 1 && r.m.shown.modes[0].id == 1000);
+  r.awake = false;
+  r.run();
+  r.m.goodRate = kDpHbr3Khz;
+  r.awake = true;
+  r.run();
+  CHECK(r.m.scanned == wide && bus() && r.m.shown.count == 2 && !r.m.shown.current);
+  r.port(false);
+  r.run();
+  r.m.off();
+
+  // The base prefers UHD. Its timing and all three UHD VICs remain selectable.
+  block[11] &= 0x7f;
+  checksum(block, 1, 28);
+  r.m.edid = makeEdid(kUhd60Rb, {kCta, block});
+  r.port(true, false, 3);
+  r.run();
+  CHECK(r.m.scanned == wide && r.m.shown.count == 6 && r.m.shown.modes[0].id == 1001);
+  CHECK(r.m.shown.modes[1].id == 1000 && r.m.shown.modes[1].timing == uhd);
+  for (unsigned i = 2; i < 6; ++i) {
+    const auto &m = r.m.shown.modes[i];
+    CHECK(m.id == 1000 + i && m.timing.width == (i == 2 ? 1920u : 3840u));
+    r.d.mode = m.timing;
+    r.run();
+    CHECK(r.m.scanned == r.d.mode && r.m.shown.current == i);
+  }
+  r.d.mode = wide;
+  r.run();
+  CHECK(r.m.scanned == wide && !r.m.shown.current);
+  r.port(false);
+  r.run();
+  r.m.off();
+
+  // With an interlaced base timing, 5K is the first usable mode. Its front and back porches are both odd.
+  ++block[16];
+  checksum(block, 1, 28);
+  auto interlaced = kHd60;
+  interlaced[17] |= 0x80;
+  r.m.edid = makeEdid(interlaced, {block});
+  r.d.mode = {};
+  r.port(true, false, 3);
+  CHECK((r.run() == Log{"hold", "power", "start 5120", "plugged"}));
+  CHECK(r.m.shown.count == 1 && r.m.scanned.width == 5120 && bus());
+  CHECK(r.m.scanned.hfp == 25 && r.m.scanned.hbp == 239);
+  r.port(false);
+  r.run();
+  r.m.off();
 }
 
 void testSidesAndLanes()
@@ -99,7 +192,7 @@ void testBlocks()
   Rig r;
   r.m.edid = makeEdid(kHd60, {kCta, Block{2, 3, 4}, displayId()});   // the last in E-DDC's second segment
   r.port(true);
-  CHECK(r.run().back() == "plugged" && r.m.shown.modes[1].timing.pixelKhz == 241500);
+  CHECK(r.run().back() == "plugged" && r.m.scanned.pixelKhz == 241500 && r.m.shown.modes[0].id == 1001);
   r.port(false);
   r.run();
   r.m.edid = makeEdid(kUhd60Rb, {Block{2, 3, 5, 0, 0x5f}});   // a data block past its end
@@ -306,7 +399,7 @@ void testSleepAndWake()
     Rig r;
     r.m.edid = makeEdid(kHd60, {kCta});
     r.port(true, false, 3);
-    CHECK(r.run().back() == "plugged" && r.m.scanned.width == 1920);
+    CHECK(r.run().back() == "plugged" && r.m.scanned.pixelKhz == 594000 && r.m.shown.modes[0].id == 1003);
     r.port(true, true, 3);   // goes unanswered
     (system ? r.awake : r.d.on) = false;
     const unsigned before = r.m.transfers;
@@ -604,6 +697,7 @@ void testOpenLink()
 int main()
 {
   testPlug();
+  testWide();
   testSidesAndLanes();
   testModes();
   testBlocks();

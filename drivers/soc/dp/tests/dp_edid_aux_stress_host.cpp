@@ -197,7 +197,9 @@ void testAdmission()
   for (uint32_t clock : {kDpMaxPixelKhz, kDpMaxPixelKhz + 1}) {
     info.modes[0].timing.pixelKhz = clock;
     CHECK(dpStreamFits(info.modes[0].timing, hbr3));
-    CHECK(buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8).count == (clock == kDpMaxPixelKhz));
+    const auto modes = buildDpExternalModes(info, hbr3, DpPixelFormat::Rgb8);
+    CHECK(modes.count == 1 && modes.modes[0].pixelHz == clock * 1000u);
+    CHECK(!buildDpExternalModes(info, {kDpHbr3Khz, 2}, DpPixelFormat::Rgb8).count);
   }
 }
 
