@@ -853,6 +853,47 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
             self.assertNotEqual(build_mod['video_version'](), v0, f'{rel} did not invalidate video_version()')
             p.write_text(orig)
 
+    def test_external_hidpi_release(self):
+        support = REPO / 'tools/build-support'
+        util = runpy.run_path(str(support / 'utilities.py'))
+        desktop = runpy.run_path(str(support / 'desktop.py'))
+        exe = 'usr/local/libexec/erhai-external-hidpi'
+        job = 'Library/LaunchDaemons/org.erhai.external-hidpi.plist'
+        drivers = {'Sm8750Dp', 'NativeGopDisplay', 'Sm8750Gpu'}
+        for name in (exe, job):
+            self.assertIn(name, util['REQUIRED_RELEASE'])
+            self.assertTrue(desktop['has_hardware'](name, drivers))
+            for driver in drivers:
+                self.assertFalse(desktop['has_hardware'](name, drivers - {driver}))
+
+        def compile_without(out, inputs, script, image):
+            for rel in util['REQUIRED']:
+                if rel == missing:
+                    continue
+                dest = out / 'utilities/install' / rel
+                dest.parent.mkdir(exist_ok=True, parents=True)
+                if rel == job:
+                    shutil.copyfile(REPO / 'userland/external-hidpi' / dest.name, dest)
+                else:
+                    dest.write_bytes(b'stub')
+
+        build = dict(graphics_compile=compile_without, stage_file=lambda *args: None, container_image=lambda *args: 'test')
+        out = self.root / 'out'
+        out.mkdir()
+        for missing in (job, exe):
+            with self.assertRaisesRegex(FileNotFoundError, Path(missing).name):
+                util['artifacts'](out, self.root / 'inputs', build)
+            self.assertFalse((out / 'utilities/.utilities-version').exists())
+        missing = None
+        base = util['artifacts'](out, self.root / 'inputs', build)
+        files = [dict(path=x, source=str(base / x), volume='Project') for x in (job, exe)]
+        desktop['relocate'](files, self.root / 'stage')
+        task = plistlib.loads(Path(files[0]['source']).read_bytes())
+        self.assertEqual(task['ProgramArguments'], ['/' + files[1]['path']])
+        self.assertFalse(task.get('RunAtLoad') or task.get('KeepAlive') or task.get('StartInterval'))
+        name = task['LaunchEvents']['com.apple.notifyd.matching']['configure']['Notification']
+        self.assertIn(f'"{name}"', (REPO / 'userland/external-hidpi/live.h').read_text())
+
     def test_userland_keys_track_their_inputs(self):
         repo = cloned_repo(self.root, ['boards', 'tools', 'userland', 'drivers', 'VERSION'])
         self.assertFalse((repo / 'tools/build-support/bluetooth.py').exists())
@@ -894,6 +935,11 @@ class ScopedKeysAndInputVerificationTest(unittest.TestCase):
         for rel in (
             'userland/torch/erhai-torch.c',
             'userland/usb-shell/sm8750-usb-shell.c',
+            'userland/external-hidpi/autodetect.m',
+            'userland/external-hidpi/refresh.m',
+            'userland/external-hidpi/profile.h',
+            'userland/external-hidpi/live.h',
+            'userland/external-hidpi/org.erhai.external-hidpi.plist',
             'userland/osk/erhai-osk.m',
             'userland/osk/TouchKeyboard.m',
             'userland/thermald/erhai-thermald.m',

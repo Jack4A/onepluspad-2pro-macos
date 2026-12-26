@@ -9,6 +9,11 @@
 #include <IOKit/IOKitLib.h>
 #include <IOKit/IOMessage.h>
 #include <stdlib.h>
+#include <string.h>
+
+extern void watchExternal(IONotificationPortRef port, CFRunLoopTimerRef timer);
+extern void checkExternal(void);
+extern int reloadExternal(const char *expected);
 
 #define SEEN CFSTR("DisplaysSeen")
 #define PEN_IN_USE CFSTR("ErhaiPenInUse")
@@ -85,7 +90,6 @@ static bool penInUse(void)
 
 static void settled(CFRunLoopTimerRef timer, void *context)
 {
-    (void)timer;
     (void)context;
     CGDirectDisplayID panel;
     CFStringRef displays = copyDisplays(&panel);
@@ -111,6 +115,7 @@ static void settled(CFRunLoopTimerRef timer, void *context)
     }
     CGDisplayModeRelease(now);
     if (displays) CFRelease(displays);
+    if (timer) checkExternal();
 }
 
 // macOS tells a reconfiguration display by display and in more than one step: a second after the last word it is over.
@@ -128,8 +133,10 @@ static void touchSays(void *context, io_service_t service, natural_t type, void 
     if (type == kIOMessageServicePropertyChange) settled(NULL, context);
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
+    if (argc == 3 && !strcmp(argv[1], "--reload-external")) return reloadExternal(argv[2]);
+    if (argc != 1) return 1;
     CFRunLoopTimerRef timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 1, 1e10, 0, 0, settled, NULL);
     CFRunLoopAddTimer(CFRunLoopGetMain(), timer, kCFRunLoopDefaultMode);
     if (CGDisplayRegisterReconfigurationCallback(changed, timer)) return 1;
@@ -137,6 +144,7 @@ int main(void)
     io_object_t interest;
     gTouch = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("ErhaiTouchHID"));
     if (gTouch) IOServiceAddInterestNotification(port, gTouch, kIOGeneralInterest, touchSays, NULL, &interest);
+    watchExternal(port, timer);
     CFRunLoopAddSource(CFRunLoopGetMain(), IONotificationPortGetRunLoopSource(port), kCFRunLoopDefaultMode);
     CFRunLoopRun();
     return 0;

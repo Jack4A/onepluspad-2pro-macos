@@ -7,6 +7,7 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
+#include <IOKit/IOMessage.h>
 #include <Sm8750DpClient.h>
 #include <Sm8750MmVotes.h>
 #include <Sm8750UsbcPort.h>
@@ -193,7 +194,7 @@ private:
     static bool dpuPublished(void *self, void *, IOService *dpu, IONotifier *);
     static void withdrawn(IOService *self);
     static void pass(void *self, const Sm8750PortDisplay *port);
-    void publish();
+    void publish(uint32_t plugs);
 };
 OSDefineMetaClassAndStructors(Sm8750Dp, IOService)
 
@@ -231,10 +232,10 @@ void Sm8750Dp::pass(void *context, const Sm8750PortDisplay *port)
     if (fresh) self->output->clientChanged();
     if (soundFresh) self->output->soundClientChanged();
     self->output->reconcile(demand);
-    self->publish();
+    self->publish(port->plugs);
 }
 
-void Sm8750Dp::publish()
+void Sm8750Dp::publish(uint32_t plugs)
 {
     const DpHotplugStatus status = output->status();
     const bool active = status == DpHotplugStatus::Active;
@@ -255,9 +256,17 @@ void Sm8750Dp::publish()
     }
     OSObject *was = copyProperty("sm8750-dp");
     OSString *before = OSDynamicCast(OSString, was);
-    if (!before || !before->isEqualTo(text)) IOLog("Sm8750Dp: %s\n", text);
+    const bool changed = !before || !before->isEqualTo(text);
+    if (changed) IOLog("Sm8750Dp: %s\n", text);
     OSSafeReleaseNULL(was);
-    setProperty("sm8750-dp", text);
+    // HPD rises identify a new connection even if the same sink comes back.
+    // A display power change alone must not re-arm the session's reload.
+    was = copyProperty("sm8750-dp-plugs");
+    OSNumber *prior = OSDynamicCast(OSNumber, was);
+    const bool attached = !prior || prior->unsigned32BitValue() != plugs;
+    OSSafeReleaseNULL(was);
+    if ((changed || attached) && (!attached || setProperty("sm8750-dp-plugs", plugs, 32)) && setProperty("sm8750-dp", text))
+        messageClients(kIOMessageServicePropertyChange, const_cast<char *>("sm8750-dp"));
     constexpr const char *kSound[] = {"none", "silent", "ready", "on"};
     if (output->sound() == kSm8750DpSoundOn) {
         const auto word = [this](uint32_t offset) { return host.rd(DpBlock::Dp, kLink + offset); };
