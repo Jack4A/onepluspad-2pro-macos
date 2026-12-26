@@ -30,6 +30,9 @@ struct Lit {
   unsigned mixed = 0;       // frames whose words are not one mode's, and flushes on top of a pending one
   unsigned stores = 0;
   bool deaf = false, granted = true, lateOnce = false;
+  bool deschedule = false, missed = false, stalled = false, early = false;
+  unsigned waits = 0, frameAtClear = 0;
+  double flushTime = 0, clearTime = 0;
   std::vector<std::pair<uint32_t, unsigned>> votes;   // and the stores before each
 
   static void words(std::map<uint64_t, uint32_t> &r, const Mode &m)
@@ -86,6 +89,7 @@ struct Lit {
   }
   void pass(double by)
   {
+    if (stalled && flushTime) { ns += by; return; }
     for (ns += by;;)
       if (clears < frame + period() && clears <= ns) {
         flush = 0;
@@ -109,7 +113,12 @@ struct Lit {
   {
     pass(200);
     ++stores;
+    if (pa == dsiReg(0, kDsiTimingDb) && !v) {
+      frameAtClear = frames;
+      clearTime = ns;
+    }
     if (pa == ctlReg(kCtl, kCtlFlush)) {
+      flushTime = ns;
       mixed += flush != 0;
       flush |= v;
       return;
@@ -130,7 +139,21 @@ struct Lit {
     lateOnce = false;
     return 0;
   }
-  void irqRestore(uintptr_t) {}
+  void irqRestore(uintptr_t)
+  {
+    if (deschedule && flushTime) {
+      deschedule = false;
+      pass(frame + period() - ns + 1000);
+    }
+  }
+  void waitVsync(uint32_t us)
+  {
+    ++waits;
+    CHECK(us && us <= kVsyncSliceUs);
+    const double timeout = us * 1e3, edge = frame + period() - ns;
+    if (early && waits == 1) pass(1000);
+    else pass(stalled || missed || timeout < edge ? timeout : edge);
+  }
   bool bandwidth(uint32_t kbps)
   {
     votes.push_back({kbps, stores});
@@ -159,6 +182,25 @@ static void testModes()
         const bool faster = kModes[b].hz > kModes[a].hz;
         CHECK(p.votes.size() == 1 && p.votes[0].first == scanoutKbps(kModes[b]) && p.votes[0].second == (faster ? 0 : p.stores));
       }
+
+  // Restoration can yield past the first edge. The DB must clear in that frame, after the DSI delay.
+  for (unsigned scenario = 0; scenario < 4; ++scenario) {
+    Lit p(0.25);
+    p.deschedule = scenario == 0;
+    p.early = scenario == 1;
+    p.missed = scenario == 2;
+    const unsigned before = p.frames;
+    const double edge = p.frame + p.period();
+    CHECK(!timing::change(p, kCtl, kModes[0], kModes[1]));
+    CHECK(p.frameAtClear == before + 1 && p.clearTime >= edge + 2e6);
+    CHECK(p.waits == (scenario == 0 ? 0u : p.early ? 2u : 1u));
+    CHECK(!p.flush && p.scans(kModes[1]) && !p.mixed);
+  }
+  Lit stopped(0.25);
+  stopped.stalled = true;
+  CHECK(timing::change(stopped, kCtl, kModes[0], kModes[1]));
+  CHECK(stopped.waits == (timing::kLatchUs + kVsyncSliceUs - 1) / kVsyncSliceUs);
+  CHECK(!stopped.regs[dsiReg(0, kDsiTimingDb)] && !stopped.regs[dsiReg(1, kDsiTimingDb)]);
 
   Lit refused(0);
   refused.granted = false;

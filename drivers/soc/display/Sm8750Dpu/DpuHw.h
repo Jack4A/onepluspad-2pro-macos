@@ -167,6 +167,8 @@ constexpr uint32_t kDsiTimingFlush = 0x1e4, kDsiTimingDb = 0x1e8;
 constexpr uint32_t kDsiTimingWords[3] = {kDsiTimingFlush, kDsiTimingDb, 0x1ec};   // what the survey reads
 
 // ------------------------------------------------------------------------------------------------------- the panel's modes
+// DpuFlip.h waitLatch() (03aee49, line 689): also recheck the frame counter on a lost vsync.
+constexpr uint32_t kVsyncSliceUs = 10000;
 constexpr unsigned modeHtotal(const Mode &m) { return kPanelWidth + m.hfp + m.hsync + m.hbp; }
 constexpr unsigned modeVtotal(const Mode &m) { return kPanelHeight + m.vfp + m.vsync + m.vbp; }
 // What the scanout reads of the DRAM, kB/s over all its channels, as Linux votes it: dpu_plane.c _dpu_plane_calc_bw for a frame of

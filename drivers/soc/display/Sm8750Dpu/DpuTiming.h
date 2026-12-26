@@ -4,6 +4,7 @@
 // engines only have to take the new words at the same frame's start. Portable (tests/dpu_refresh_host.cpp); the Io is DpuSlices.h's
 // with, instead of its guard,
 //   void wr(uint64_t pa, uint32_t v)      a 32-bit store, done before the next one
+//   void waitVsync(uint32_t us)          wait for the panel interrupt, already armed by the caller
 //   bool bandwidth(uint32_t kbps)         the panel's scanout reads this much of the DRAM from now on; false when that is not granted
 #pragma once
 #include "DpuColdLink.h"
@@ -75,11 +76,20 @@ const char *change(Io &io, unsigned ctl, const Mode &from, const Mode &to)
   stage(io, next);
   io.wr(ctlReg(ctl, kCtlIntfFlush), kIntfFlushDsi);
   io.wr(ctlReg(ctl, kCtlFlush), kFlushIntf);
+  // Record the frame after the ordered flush, before restoring interrupts. A deschedule at
+  // restore can span the very edge we want. An interrupt alone never proves it happened.
+  const uint64_t counter = intfReg(1, kIntfFrameCount);
+  const uint32_t frame = io.rd(counter);
+  const uint64_t start = io.nowUs();
   io.irqRestore(interrupts);
-
-  // The frame's end, and dsi_ctrl_timing_db_update()'s longest wait after it.
-  Frames edge;
-  const bool ended = waitFrameEdge(io, kLatchUs, &edge);
+  bool ended;
+  while (!(ended = io.rd(counter) != frame)) {
+    const uint64_t elapsed = io.nowUs() - start;
+    if (elapsed >= kLatchUs) break;
+    const uint32_t left = kLatchUs - uint32_t(elapsed);
+    io.waitVsync(left < kVsyncSliceUs ? left : kVsyncSliceUs);
+  }
+  // dsi_ctrl_timing_db_update()'s longest wait after the frame's end.
   io.sleepMs(2);
   for (unsigned l = 0; l < kPanelLinks; ++l) {
     io.wr(dsiReg(l, kDsiTimingFlush), 0);

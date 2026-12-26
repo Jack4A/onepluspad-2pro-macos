@@ -799,6 +799,7 @@ struct TimingIo {
   uint64_t nowUs() { return sm8750dpu::nowUs(); }
   uintptr_t irqOff() { return uintptr_t(ml_set_interrupts_enabled(FALSE)); }
   void irqRestore(uintptr_t s) { ml_set_interrupts_enabled(boolean_t(s)); }
+  void waitVsync(uint32_t us) { gHw.waitVsync(us); }
   bool bandwidth(uint32_t kbps)
   {
     panelBandwidth(kbps);
@@ -811,7 +812,9 @@ IOReturn modeFunction(unsigned mode)
 {
   if (mode >= sizeof kModes / sizeof kModes[0]) return kIOReturnBadArgument;
   if (!__atomic_load_n(&gServing, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
+  const uint64_t request = nowUs();
   IOLockLock(gLock);
+  const uint64_t locked = nowUs();
 #if SM8750_DPU_EXTERNAL
   if (!gPanelPaused) gFlipper.settle();
   if (gFlipper.unlatched || !reclaim(mode, gFlipper.current.sourceHeight)) {
@@ -819,13 +822,17 @@ IOReturn modeFunction(unsigned mode)
     return kIOReturnNotReady;
   }
 #endif
+  const uint64_t ready = nowUs();
+  uint64_t start = ready, end = ready;
   const unsigned from = gFlipper.mode;
   const bool asleep = gPanelPaused;
   const char *why = nullptr;
   if (!asleep && mode != from) {
     TimingIo io;
     gFlipper.hold();
+    start = nowUs();
     why = timing::change(io, unsigned(gFlipper.path.ctl), kModes[from], kModes[mode]);
+    end = nowUs();
     if (!why) gFlipper.mode = mode;
     gFlipper.vsyncOff();
 #if SM8750_DPU_EXTERNAL
@@ -834,7 +841,9 @@ IOReturn modeFunction(unsigned mode)
   }
   IOLockUnlock(gLock);
   if (asleep) return kIOReturnNotReady;
-  note("panel: %u Hz -> %u Hz: %s", kModes[from].hz, kModes[mode].hz, why ? why : "done");
+  note("panel: %u Hz -> %u Hz: %s (us: lock %llu, settle/reclaim %llu, hold %llu, timing %llu)",
+       kModes[from].hz, kModes[mode].hz, why ? why : "done", (unsigned long long)(locked - request),
+       (unsigned long long)(ready - locked), (unsigned long long)(start - ready), (unsigned long long)(end - start));
   return why ? kIOReturnIOError : kIOReturnSuccess;
 }
 #endif
