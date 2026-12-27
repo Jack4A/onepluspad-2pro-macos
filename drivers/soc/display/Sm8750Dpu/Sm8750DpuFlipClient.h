@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The Sm8750Dpu service's flip interface (B1b, docs/drivers/dpu.md section 4.1), header only: no link dependency. The caller finds the
 // service by its class name (IOService::serviceMatching("Sm8750Dpu"), registered only with sm8750-dpu=2; flips served with sm8750-dpu=2) and calls
-//   service->callPlatformFunction("Sm8750DpuFlip", false, request, handoff, nullptr, nullptr)
+//   service->callPlatformFunction("Sm8750DpuFlip", false, request, handoff, lifetime, nullptr)
 // with a Sm8750DpuFlipRequest. It returns kIOReturnSuccess when the request was understood; the outcome is request->result:
 //   surface != nullptr   scan that IOSurface out directly: its pages are mapped into an IOVA window of the DPU's SMMU bank (once per
 //                        surface), the CPU caches over the rows the DPU fetches are cleaned, the pipes that scan the boot framebuffer
@@ -23,6 +23,14 @@
 #define kSm8750DpuServiceClass "Sm8750Dpu"
 #define kSm8750DpuFlipFunction "Sm8750DpuFlip"
 #define kSm8750DpuFlipVersion 8u
+
+// Optional third argument for a synchronous external flip. Check under the output lock:
+// a caller can have been preempted between its last size check and a same-size reconnect.
+struct Sm8750DpuFlipLifetime {
+  const uint64_t *retired;
+  uint64_t serial;
+  bool current() const { return serial > __atomic_load_n(retired, __ATOMIC_ACQUIRE); }
+};
 
 // The output every request names: the panel, or the display on the USB-C port (Sm8750DpuOutput.h starts and stops it). A board without
 // [display.external] has only the first.

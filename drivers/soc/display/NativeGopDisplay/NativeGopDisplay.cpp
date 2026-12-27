@@ -392,6 +392,9 @@ private:
     IOReturn publishMode(unsigned int timingID);
     void askDisplayPort(Sm8750DpDisplayOp, bool on = false);
     void flipExternal(const Job &, bool finished, bool covered, bool *settled);
+    void publishExternalRaster_gated();
+    uint64_t fExternalRaster = 0;   // zero when unplugged
+    uint64_t fUnplugSerial = 0;   // jobs through this serial belong to a disconnected sink
     void countShown(const Job &, bool latched, uint64_t latchAbs);
     void releaseLayers();
     // The rate the display scans out at, told through every interface WindowServer reads (GopRefresh.h): the timing element,
@@ -644,7 +647,7 @@ private:
     bool dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete = false,
                  const gopcompose::BaseGeometry *geometry = nullptr, bool keepBase = false,
                  IOSurface *cursorSurface = nullptr, const gopcompose::Overlay *cursorOverlay = nullptr,
-                 const Rect *cursorOnPanel = nullptr);
+                 const Rect *cursorOnPanel = nullptr, Sm8750DpuFlipLifetime *lifetime = nullptr);
     // The Sm8750Dpu callouts (docs/drivers/dpu.md §4.3-4.5), each off without its boot argument (and then nothing of this runs):
     //   sm8750-dpu-pcc=1|2       swap_set_color_matrix / set_gamma_table: logged (their raw bytes, B1d-0) and handed to Sm8750Dpu's
     //                           PCC (Sm8750DpuColorMatrix / Sm8750DpuGammaTable); 2 also lets Sm8750Dpu read a whole 0xc0c-byte table
@@ -1262,6 +1265,7 @@ void NativeGopDisplay::plug_gated(const Sm8750DpDisplay &display)
             GOPLOG("external display: no scale-resolutions published\n");
         OSSafeReleaseNULL(sizes);
         fPlugged = true;
+        publishExternalRaster_gated();
         hotPlug_notify(1);
         GOPLOG("external display: %s %s plugged in, %u modes, %ux%u at %u Hz\n", display.vendor, display.name, display.count,
                mode.timing.width, mode.timing.height, fRefreshHz);
@@ -1279,12 +1283,27 @@ void NativeGopDisplay::unplug_gated()
     if (!fPlugged)
         return;
     fPlugged = false;
+    publishExternalRaster_gated();
     fHwVsyncLive = false;
     removeProperty("scale-resolutions");
     hotPlug_notify(0);
     swap_begin_gated();   // a swap held for its time waited for a vsync that does not come any more
+    __atomic_store_n(&fUnplugSerial, fPipe.serial, __ATOMIC_RELEASE);   // include the swaps drained above
     releaseLayers();   // a job under way holds its own
+    fPipe.refreshLeft = 0;
     GOPLOG("external display: unplugged after %llu frames\n", fPresented);
+}
+
+void NativeGopDisplay::publishExternalRaster_gated()
+{
+    const uint64_t size = fPlugged ? (uint64_t(fVideo.v_width) << 32) | fVideo.v_height : 0;
+    __atomic_store_n(&fExternalRaster, size, __ATOMIC_RELEASE);
+    if (!size && fCopyLock) {
+        IOLockLock(fCopyLock);
+        __atomic_store_n(&fUnfinished, false, __ATOMIC_RELEASE);
+        IOLockWakeup(fCopyLock, &fSlot, true);
+        IOLockUnlock(fCopyLock);
+    }
 }
 
 void NativeGopDisplay::setExternalMode_gated(const Sm8750DpDisplay::Mode &mode)
@@ -2426,7 +2445,7 @@ void NativeGopDisplay::setFlippedSurface(IOSurface *surface, const gopcompose::B
 bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request, bool producerComplete,
                                const gopcompose::BaseGeometry *geometry, bool keepBase,
                                IOSurface *cursorSurface, const gopcompose::Overlay *cursorOverlay,
-                               const Rect *cursorOnPanel)
+                               const Rect *cursorOnPanel, Sm8750DpuFlipLifetime *lifetime)
 {
     if (!fDpu) {
         const uint64_t now = mach_absolute_time();
@@ -2497,7 +2516,7 @@ bool NativeGopDisplay::dpuFlip(IOSurface *surface, Sm8750DpuFlipRequest *request
         request->cursor.op = kSm8750DpuCursorHide;
     }
     void *handoff = producerComplete ? reinterpret_cast<void *>(kSm8750DpuFlipProducerComplete) : nullptr;
-    if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, nullptr, nullptr) != kIOReturnSuccess)
+    if (fDpu->callPlatformFunction(fDpuFlipSymbol, false, request, handoff, lifetime, nullptr) != kIOReturnSuccess)
         return false;
     const bool idle = isExternal() && request->result == kSm8750DpuFlipPaused;
     if ((surface || keepBase) && request->result != kSm8750DpuFlipShown && !idle && fRefusals++ < 8)
@@ -2852,23 +2871,26 @@ void NativeGopDisplay::flipExternal(const Job &job, bool finished, bool covered,
 {
     IOSurface *base = static_cast<IOSurface *>(const_cast<void *>(job.base));
     IOSurface *cursor = static_cast<IOSurface *>(const_cast<void *>(job.overlay));
-    Sm8750DpuFlipRequest request{};
-    request.result = kSm8750DpuFlipPaused;
-    if (finished) {
-        const uint32_t width = uint32_t(fVideo.v_width), height = uint32_t(fVideo.v_height);
+    const uint64_t size = __atomic_load_n(&fExternalRaster, __ATOMIC_ACQUIRE);
+    Sm8750DpuFlipLifetime lifetime{&fUnplugSerial, job.serial};
+    *settled = !size || !lifetime.current();
+    if (!*settled && finished) {
+        Sm8750DpuFlipRequest request{};
+        request.result = kSm8750DpuFlipOff;
+        const uint32_t width = uint32_t(size >> 32), height = uint32_t(size);
         gopcompose::Overlay o;
         overlayOf(cursor, job.x1, job.y1, &o);
         const Rect onPanel = gopcompose::overlayOnPanel(o, width, height);
         const auto geometry = base ? gopscale::resolve(job.geometry, uint32_t(ioSurfaceWidth(base)), uint32_t(ioSurfaceHeight(base)), width, height)
                                    : gopcompose::BaseGeometry{};
-        if (dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, cursor, &o, &onPanel)) {
+        if (__atomic_load_n(&fExternalRaster, __ATOMIC_ACQUIRE) == size &&
+            dpuFlip(base, &request, covered, &geometry, job.kind == Job::kCursor, cursor, &o, &onPanel, &lifetime)) {
             fFlips++;
             if (request.latched)
                 countShown(job, true, request.latchTimeAbs);
         }
         *settled = gopexternal::settled(base != nullptr, request.result);
     }
-    __atomic_store_n(&fUnfinished, !*settled, __ATOMIC_RELEASE);
 }
 
 // The swap path only: looks Sm8750Gpu's service up, once a second until found.
@@ -2984,8 +3006,12 @@ void NativeGopDisplay::copyLoop()
         runJob(job, finished, covered, fence, &flipped);
         if (fShotEnabled)
             __atomic_add_fetch(&fShotEpoch, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
         IOLockLock(fCopyLock);
+        if (isExternal()) {
+            if (job.serial <= __atomic_load_n(&fUnplugSerial, __ATOMIC_ACQUIRE)) flipped = true;
+            __atomic_store_n(&fUnfinished, !flipped, __ATOMIC_RELEASE);
+        }
+        __atomic_store_n(&fLastFlipped, flipped, __ATOMIC_RELEASE);
         uint64_t done = 0;
         const bool signal = gopcompose::finishJob(fBusy, &done, fWaitSerial);
         fDoneSerial = done;
@@ -4081,6 +4107,7 @@ IOReturn NativeGopDisplay::selectMode_gated(unsigned int timingID)
         if (mode == &fExternal.modes[fExternal.current])
             return publishMode(timingID);
         setExternalMode_gated(*mode);
+        publishExternalRaster_gated();
         askDisplayPort(kSm8750DpSelect);
     } else {
         if (timingID == fTimingID)

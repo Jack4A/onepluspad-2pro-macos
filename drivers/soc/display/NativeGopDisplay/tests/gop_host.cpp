@@ -2403,6 +2403,13 @@ static void testExternal()
   CHECK(!recommendations(d.modes[0].timing, [](const uint32_t *, unsigned) { return false; }));
   CHECK(settled(true, kSm8750DpuFlipShown) && settled(true, kSm8750DpuFlipPaused) && settled(false, kSm8750DpuFlipLatch));
   CHECK(!settled(true, kSm8750DpuFlipLatch) && !settled(true, kSm8750DpuFlipSize));
+  // A queued swap drained on unplug and an older in-flight swap can reach the
+  // DPU lock after a different sink of the same size has already started.
+  uint64_t retired = 0;
+  const Sm8750DpuFlipLifetime old{&retired, 8}, drained{&retired, 9}, fresh{&retired, 10};
+  CHECK(old.current() && drained.current());
+  __atomic_store_n(&retired, 9, __ATOMIC_RELEASE);
+  CHECK(!old.current() && !drained.current() && fresh.current());
   char id[37], other[37];
   uuid(d, id);
   CHECK(!strcmp(id, "10ACA11E-004C-34B1-2B07-E30002580154"));
