@@ -1631,6 +1631,11 @@ A830_STATIC_ASSERT(PKX110_PANEL_FRAME_BYTES == 0xC3F000u && PKX110_SCANOUT_BUF(2
 #define A8XX_PM4_CP_BLIT                0x2Cu          /* 负载：OP [3:0] */
 #define A8XX_CP_BLIT_OP_SCALE           3u
 #define A8XX_EVENT_CCU_CLEAN_COLOR      0x21u          /* vgt_event_type（A7XX 起） */
+/* Mesa a6xx.xml: A2D UBWC flags, TPL1 source descriptor, GRAS source bounds (inclusive Q8). */
+#define A8XX_RB_A2D_DEST_FLAG_BUFFER_BASE      0x8c20u
+#define A8XX_TPL1_A2D_SRC_TEXTURE_INFO         0xb2c0u
+#define A8XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE    0xb2cau
+#define A8XX_GRAS_A2D_SRC_XMIN                 0x8501u
 #define A8XX_GRAS_A2D_BLT_CNTL          0x08500u
 #define A8XX_GRAS_A2D_DEST_TL           0x08505u       /* a6xx_reg_xy：X [13:0]，Y [29:16] */
 #define A8XX_GRAS_A2D_DEST_BR           0x08506u

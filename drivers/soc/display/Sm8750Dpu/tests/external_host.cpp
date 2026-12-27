@@ -412,6 +412,20 @@ static void testTrouble()
   p.dpu.ignoreFlush = false;
   p.run(1);
   CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.shows(b, t.width * 4) && p.out.st.lateLatches == 1);
+  // A cursor hide has no new slot. The full-frame retry with the same base
+  // must not take a zero flush mask for confirmation of the pending hide.
+  FakeSurface arrow(0x920000000ull, 64 * 256);
+  q.cursor = curReq(&arrow, 100, 100);
+  CHECK(p.out.request(q) == kSm8750DpuFlipShown && !p.dpu.pointer.empty());
+  p.dpu.ignoreFlush = true;
+  q.keepBase = 1;
+  q.cursor = curReq(nullptr, 0, 0);
+  CHECK(p.out.request(q) == kSm8750DpuFlipLatch && !p.dpu.pointer.empty());
+  q.keepBase = 0;
+  CHECK(p.out.request(q) == kSm8750DpuFlipLatch && p.out.cursorSlots.shown >= 0 && !p.dpu.pointer.empty());
+  p.dpu.ignoreFlush = false;
+  p.run(1);
+  CHECK(p.out.request(q) == kSm8750DpuFlipShown && p.out.cursorSlots.shown < 0 && p.dpu.pointer.empty());
   // A timing engine that does not stop is told, and the windows go all the same.
   p.dpu.stuck = true;
   CHECK(!p.out.stop() && p.empty() && p.ext.liveCookies == 0);

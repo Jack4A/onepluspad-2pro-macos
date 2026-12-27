@@ -1,35 +1,12 @@
 /* SPDX-License-Identifier: MIT */
 #include "A830SelfTest.h"
-#include "A830Regs.h"
-#include "AdrenoPM4.h"
+#include "Adreno830Stream.h"
 #include "Adreno830Status.h"
 
 extern "C" A830SelfTestReport a830_selftest_last;
 A830SelfTestReport a830_selftest_last;
 
 namespace {
-/* A tiny PM4 writer over a caller buffer: any packet that does not fit makes the whole stream empty (0 words). */
-struct Stream {
-    uint32_t *out;size_t capacity,count;bool bad;
-    bool room(size_t n) {if(bad || count+n>capacity) {bad=true;return false;}return true;}
-    void type7(uint32_t opcode,uint32_t payload)
-    {
-        uint32_t header=0;
-        if(AdrenoPM4Type7(opcode,payload,&header)!=AdrenoPM4Success) {bad=true;return;}
-        if(room(1))out[count++]=header;
-    }
-    void type4(uint32_t reg,uint32_t payload)
-    {
-        uint32_t header=0;
-        if(AdrenoPM4Type4(reg,payload,&header)!=AdrenoPM4Success) {bad=true;return;}
-        if(room(1))out[count++]=header;
-    }
-    void word(uint32_t value) {if(room(1))out[count++]=value;}
-    void reg(uint32_t reg,uint32_t value) {type4(reg,1);word(value);}
-    void event(uint32_t event) {type7(A8XX_PM4_CP_EVENT_WRITE7,1);word(event);}
-    size_t done() const {return bad?0:count;}
-};
-
 void barrier() {__atomic_thread_fence(__ATOMIC_SEQ_CST);}
 uint32_t v9aPattern(unsigned round,unsigned line,unsigned word) {return 0xA9000000u|round<<20|line<<8|word;}
 uint32_t v9bOld(unsigned line) {return 0xB0000000u|line;}
@@ -47,7 +24,7 @@ uint32_t A830SelfTest::timeoutUs() const {return env_.timeout_us?env_.timeout_us
 
 size_t A830SelfTest::memWriteWords(uint64_t iova,uint32_t value,uint32_t *out,size_t capacity)
 {
-    Stream s{out,capacity,0,false};
+    Adreno830Stream s{out,capacity,0,false};
     s.type7(A8XX_PM4_CP_MEM_WRITE,3);s.word(uint32_t(iova));s.word(uint32_t(iova>>32));s.word(value);
     return s.done();
 }
@@ -56,7 +33,7 @@ size_t A830SelfTest::memWriteWords(uint64_t iova,uint32_t value,uint32_t *out,si
  * round left (CACHE_INVALIDATE7, as the framed submissions do). */
 size_t A830SelfTest::copyWords(const uint64_t *src,const uint64_t *dst,size_t count,bool invalidate,uint32_t *out,size_t capacity)
 {
-    Stream s{out,capacity,0,false};
+    Adreno830Stream s{out,capacity,0,false};
     if(invalidate)s.event(A8XX_EVENT_CACHE_INVALIDATE7);
     for(size_t i=0;i<count;++i) {
         s.type7(A8XX_PM4_CP_MEM_TO_MEM,5);
@@ -68,7 +45,7 @@ size_t A830SelfTest::copyWords(const uint64_t *src,const uint64_t *dst,size_t co
 
 size_t A830SelfTest::fillWords(const uint64_t *dst,const uint32_t *values,size_t count,uint32_t *out,size_t capacity)
 {
-    Stream s{out,capacity,0,false};
+    Adreno830Stream s{out,capacity,0,false};
     for(size_t i=0;i<count;++i) {
         s.type7(A8XX_PM4_CP_MEM_WRITE,3);s.word(uint32_t(dst[i]));s.word(uint32_t(dst[i]>>32));s.word(values[i]);
     }
@@ -81,7 +58,7 @@ size_t A830SelfTest::fillWords(const uint64_t *dst,const uint32_t *values,size_t
  * CACHE_CLEAN that stopped the A740 on write-back inner-shareable targets. */
 size_t A830SelfTest::blitWords(uint64_t iova,uint32_t bytes,uint32_t value,uint32_t *out,size_t capacity)
 {
-    Stream s{out,capacity,0,false};
+    Adreno830Stream s{out,capacity,0,false};
     if((iova&63) || !bytes || (bytes&3) || bytes/4>0x4000) {s.bad=true;return 0;}
     const uint32_t texels=bytes/4;
     s.type7(A8XX_PM4_CP_THREAD_CONTROL,1);s.word(A8XX_CP_THREAD_SYNC|A8XX_CP_THREAD_BR);

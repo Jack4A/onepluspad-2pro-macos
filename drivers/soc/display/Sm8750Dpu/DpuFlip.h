@@ -1465,6 +1465,10 @@ class Flipper {
     r.latchTimeAbs = 0;
     r.latchSeq = 0;
     if (state == State::ready) settle();
+    // An external retry can need no new writes (e.g. hiding a cursor).
+    // An empty flush cannot confirm that the previous one latched.
+    if constexpr (!Out::kPanel)
+      if (unlatched) return refuse(r, kSm8750DpuFlipLatch);
     if (r.keepBase) return flipCursorOnly(r);
     return r.surface ? flipSurface(r, producerComplete) : toBoot(r);
   }

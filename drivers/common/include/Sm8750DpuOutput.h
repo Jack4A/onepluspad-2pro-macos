@@ -12,6 +12,8 @@
 #define kSm8750DpuOutputFunction "Sm8750DpuOutput"
 #define kSm8750DpuOutputVersion 1u
 
+constexpr uint32_t kSm8750DpuExternalSlotBytes = 80u << 20;
+
 struct Sm8750DpuTiming {
   uint32_t width, hfp, hsync, hbp;
   uint32_t height, vfp, vsync, vbp;
