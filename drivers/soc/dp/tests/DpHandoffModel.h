@@ -506,6 +506,6 @@ struct Rig {
   uint32_t link(uint32_t offset) { return m.reg(DpBlock::Dp, kLink + offset); }
 };
 
-inline const Log kUp{"hold", "power", "start 3840", "plugged"}, kDown{"unplugged", "stop", "power off", "release"};
+inline const Log kUp{"hold", "power", "start 3840", "plugged"}, kDown{"stop", "power off", "release", "unplugged"};
 
 } // namespace sm8750dp::test
